@@ -284,8 +284,8 @@ static void rbtime_sntp_notification_cb(struct timeval *tv)
      * actions always run. (code review M13) */
     /* Host-clock builds call this from rbtime_force_sntp_sync inside the sync task, which already holds the time lock.
      * Taking a non-recursive mutex we hold stalls 100 ms, and when another task waits on it (priority inherited) the
-     * timeout asserts in vTaskPriorityDisinheritAfterTimeout — the ESPHome first-boot reset that safe mode rolled back.
-     * The holder does that bookkeeping itself, so take the lock only when someone else holds it or nobody does. */
+     * timeout asserts in vTaskPriorityDisinheritAfterTimeout. The holder does that bookkeeping itself, so take the
+     * lock only when someone else holds it or nobody does. (The SNTP build calls it from the lwIP task: unaffected.) */
     bool held_by_me = g_time_ctx.mutex != NULL &&
                       xSemaphoreGetMutexHolder(g_time_ctx.mutex) == xTaskGetCurrentTaskHandle();
     bool locked = !held_by_me && rbtime_lock(100);
@@ -378,6 +378,15 @@ static bool rbtime_is_network_available(void)
  */
 static rbpower_err_t rbtime_init_sntp(const rbtime_config_t *config)
 {
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* Accelerated stats test (RBGRID_STATS_TIME_SCALE>1): do NOT start SNTP. The statistics boundary
+     * clock runs on uptime×scale (NTP-immune), so real wall time isn't needed, and the periodic NTP
+     * resync (every resync_interval_sec) would only perturb the deterministic accelerated test. */
+    (void)config;
+    ESP_LOGW("RBTIME", "⏩ SNTP DISABLED (accelerated stats test mode, scale=%d) — clock is uptime-based",
+             RBGRID_STATS_TIME_SCALE);
+    return RBPOWER_OK;
+#endif
     /* A host keeps the system clock (ESPHome `time: sntp`): no SNTP client of our own; the sync task reads the
      * clock (rbtime_force_sntp_sync). */
     (void)config;

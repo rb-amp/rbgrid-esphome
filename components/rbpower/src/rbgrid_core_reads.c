@@ -8,6 +8,8 @@
  *
  * Moved out of rbwebserver_api.c (HTTP handlers there are thin wrappers over these).
  */
+#include "rbstorage_media.h"
+#include "rbextflash_operations.h"
 #include "rbgrid_tz.h"   /* RBgrid local time: own zone, not the process TZ */
 #include "rbgrid_core.h"
 #include "rbgrid_core_priv.h"
@@ -78,6 +80,15 @@ uint32_t rbgrid_foreach_valid_record(rbpower_unit_id_t unit, int stat_period, in
                                            uint32_t from, uint32_t to,
                                            void (*cb)(const rbpower_period_statistics_t *, void *), void *ctx)
 {
+    return rbgrid_foreach_valid_record_ex(unit, stat_period, flash_period, from, to, false, 0, cb, ctx);
+}
+
+/* As rbgrid_foreach_valid_record; stop_before_from ends the walk at the first record older than @p from (rows come
+ * newest first, so nothing inside the window follows), deadline_us (esp_timer, 0 = none) ends it when passed. */
+uint32_t rbgrid_foreach_valid_record_ex(rbpower_unit_id_t unit, int stat_period, int flash_period,
+                                        uint32_t from, uint32_t to, bool stop_before_from, int64_t deadline_us,
+                                        void (*cb)(const rbpower_period_statistics_t *, void *), void *ctx)
+{
     uint32_t valid_total = 0;
     rbgrid_history_get_buffer_info(unit, (rbpower_period_t)flash_period, RBPOWER_DATA_TYPE_ELECTRICAL, &valid_total);
     if (valid_total == 0) return 0;
@@ -103,9 +114,12 @@ uint32_t rbgrid_foreach_valid_record(rbpower_unit_id_t unit, int stat_period, in
             if (ts >= last_ts) continue;
             last_ts = ts;
             emitted++;
+            if (ts < from && stop_before_from) { emitted = valid_total; break; }   // older than the window: done
             if (ts < from || ts > to) continue;              // outside the requested window
             cb(&st[i], ctx);
         }
+        if (emitted >= valid_total) break;
+        if (deadline_us && esp_timer_get_time() > deadline_us) break;
         if (got < RBAPI_REC_BATCH) break;                    // physical ring exhausted
         idx += got;
         /* a background (priority-1) caller would otherwise run this flash scan back to back and starve
@@ -296,9 +310,11 @@ char *rbgrid_build_economics_json(rbpower_unit_id_t unit)
  */
 char *rbgrid_build_summary_json(rbpower_unit_id_t unit, int sp, const char *period_str, uint32_t from, uint32_t to)
 {
-    // Range totals: sum the VALID period records in [from,to] (bounded + skips empties — same helper as CSV).
+    // Range totals: sum the VALID period records whose END ts is in (from,to] (bounded + skips empties — same helper as
+    // CSV). Records are stamped with the period END, so a record ending exactly at `from` (yesterday's last hour for
+    // from = midnight) lies before the window: the lower bound is exclusive (bridge check 20.11).
     struct rbapi_sum_ctx sc = {0};
-    rbgrid_foreach_valid_record(unit, sp, rbgrid_period_str_to_flash(period_str), from, to, rbapi_sum_emit, &sc);
+    rbgrid_foreach_valid_record(unit, sp, rbgrid_period_str_to_flash(period_str), from ? from + 1 : 0, to, rbapi_sum_emit, &sc);
 
     float cost_zone[RBPOWER_TARIFF_ZONE_COUNT] = {0}, rev_zone[RBPOWER_TARIFF_ZONE_COUNT] = {0};
     rbpower_tariff_get_zone_stats(unit, cost_zone, rev_zone);
@@ -376,8 +392,17 @@ char *rbgrid_build_schema_json(void)
     /* API contract v4 (additive): build flavor, hardware profile, storage state, the
      * per-source electrical key sets and the quality-bit dictionary. */
     cJSON_AddStringToObject(root, "build", "full");
+    /* The chip this firmware is built for: the web app checks firmware files against it (an S3 hub reported the
+     * ESP32 profile and the app refused S3 files, 30.11). hw_profile follows the chip. */
+    cJSON_AddStringToObject(root, "idf_target", CONFIG_IDF_TARGET);
+#if CONFIG_IDF_TARGET_ESP32S3
+    cJSON_AddStringToObject(root, "hw_profile", "esp32s3-psram");
+#else
     cJSON_AddStringToObject(root, "hw_profile", "esp32-wrover-psram");
+#endif
     cJSON_AddStringToObject(root, "storage_state", rbstats_store_state_str());
+    cJSON_AddStringToObject(root, "stats_media", rbmedia_stats_media_str());   /* "none" = statistics chip missing */
+    cJSON_AddNumberToObject(root, "history_slots", (rbmedia_mode() == RBMEDIA_NONE ? 0 : rbpower_flash_max_usable_slots()));   /* points that can keep history */
     cJSON_AddNumberToObject(root, "history_schema_ver", 4);   /* history record JSON forms */
     {   /* time_quality — same source as the telemetry frame */
         extern uint8_t rbtime_quality(uint32_t *sync_age_s_out);
@@ -426,7 +451,11 @@ char *rbgrid_build_schema_json(void)
     cJSON_AddBoolToObject(cap, "adcUnboundDiscovery", false);   // known gap: /api/v1/sensors lists i2c-unbound only
     cJSON_AddBoolToObject(cap, "historyTimeRange", true);
     cJSON_AddBoolToObject(cap, "auth", true);
+    #if CONFIG_ESP_HTTPS_SERVER_ENABLE
     cJSON_AddBoolToObject(cap, "https", true);
+#else
+    cJSON_AddBoolToObject(cap, "https", false);   /* the hub serves plain HTTP; the flag said true since v1.1.0 */
+#endif
     cJSON_AddBoolToObject(cap, "provisioning", true);
     cJSON_AddBoolToObject(cap, "configBackup", true);
     cJSON_AddBoolToObject(cap, "inputAggregate", true);   /* history/economics ?unit=input: the grid input summed over its points (1.1.6) */
@@ -510,6 +539,7 @@ char *rbgrid_build_schema_json(void)
         /* input-field limits (BYTES, utf-8) — UI renders counters from here, no hardcode */
         cJSON *lim = cJSON_AddObjectToObject(root, "limits");
         cJSON_AddNumberToObject(lim, "short_name_bytes", 24);
+        cJSON_AddNumberToObject(lim, "ui_state_bytes", 8192);   /* PUT /api/system/ui-state body limit */
         cJSON_AddNumberToObject(lim, "name_bytes", 31);
         cJSON_AddNumberToObject(lim, "origins_max", 8);
         rbgrid_json_add_config_ranges(lim);          /* limits.ranges — numeric config bounds */
@@ -543,6 +573,7 @@ char *rbgrid_build_schema_json(void)
         { "/api/v1/summary",            "GET",      "composite", false, false, "unit,period,from,to" },
         { "/api/v1/export.csv",         "GET",      "1-csv",     false, false, "unit,period,type,from,to" },
         { "/api/v1/espnow",             "GET,POST", "composite", true,  false, "action(pair|add|remove|disable|enable|latch),mac,seconds,channels" },
+        { "/api/v1/espnow/ota",         "POST",     "composite", true,  false, "mac (query); body = node firmware image; progress in GET /api/v1/espnow node_ota" },
         { "/api/v1/units",              "POST",     "n/a",       true,  false, "sensor,name,role,stat_class,point,reuse" },
         { "/api/v1/units/{hex}",        "POST,DELETE","n/a",     true,  false, "name,short_name,phase,rated_power_w,max_current_a,role,group_id,role_trunk,invert_sign,charge_threshold_w,idle_timeout_min,ct_code (POST=params patch; invert_sign + ct_code apply live; ct_code = enums.ct_model, rbAmp current channels; EV overrides 0 = system.ev)" },
         { "/api/v1/units/{hex}/rebind", "POST",     "n/a",       true,  false, "module,ch" },
@@ -569,7 +600,8 @@ char *rbgrid_build_schema_json(void)
         { "/api/system/ui-upload",      "POST",     "n/a",       true,  false, "path (query); body=raw file" },
         { "/api/system/ui-commit",      "POST",     "n/a",       true,  false, "force (query); body=ui-manifest.json" },
         { "/api/system/ap",             "GET,POST", "n/a",       true,  false, "GET: AP ssid/password (admin token, armed hub only); POST {password}: the user sets the AP password (\"\" = setup password)" },
-        { "/api/system/lang",           "GET,POST", "n/a",       true,  false, "code (query, ISO 639-1); body=language pack JSON ≤ 200 KB; one pack kept; served at /lang/<code>.json" },
+        { "/api/system/lang",           "GET,POST", "n/a",       true,  false, "code (query, ISO 639-1), sha256 (query, optional); body=the published pack gzip ≤ 200 KB; one pack kept; served compressed at /lang/<code>.json.gz" },
+        { "/api/system/ui-state",       "GET,PUT,DELETE","n/a",  true,  false, "the app's dashboard layout, stored as is: GET → document + X-UI-State-Rev (404 {rev:0} when none); PUT ?rev=<n> body=JSON ≤ limits.ui_state_bytes → {rev:n+1}, 409 {rev} on a stale rev (0 = none expected); DELETE → {rev:0}" },
         /* routes served but listed here only from 1.2.0 (the API reference is generated from this table) */
         { "/api/system/mqtt-ca",        "GET,POST,DELETE","n/a", true,  true,  "POST body = PEM (<= 8192 B, one or more certificates); DELETE = public CA bundle" },
         { "/api/system/time-config",    "GET",      "composite", false, false, "read-only time settings view" },
@@ -581,6 +613,10 @@ char *rbgrid_build_schema_json(void)
         { "/api/v1/i2c/scan",           "POST",     "n/a",       true,  false, "bus" },
         { "/api/v1/i2c/modules",        "POST",     "n/a",       true,  false, "bus,addr" },
         { "/api/v1/i2c/modules/{m}/address","POST", "n/a",       true,  false, "addr" },
+        { "/api/v1/i2c/modules/{m}/bus","POST",     "n/a",       true,  false, "bus" },
+        { "/api/v1/i2c/modules/{m}/drdy","POST",    "n/a",       true,  false, "gpio" },
+        { "/api/v1/i2c/buses/{b}",      "POST",     "n/a",       true,  true,  "sda,scl | off (board pin profile checked; applied after a restart: reboot_pending)" },
+        { "/api/v1/led",                "GET,POST", "composite", true,  false, "status LEDs: GET what they show; POST mode(full|quiet|off), identify(seconds|true|false), ack(true)" },
         { "/api/v1/dynprice",           "GET,POST", "composite", true,  false, "dynamic price config, providers, live state" },
         { "/api/v1/price",              "GET,POST", "composite", true,  false, "price push (HA source) / resolved prices / log" },
         { "/api/v1/rules",              "GET,POST", "composite", true,  false, "cheap windows (threshold|cheapest|deadline)" },

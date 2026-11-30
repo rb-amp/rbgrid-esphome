@@ -15,7 +15,8 @@ from pathlib import Path
 import esphome.codegen as cg
 import esphome.config_validation as cv
 import esphome.final_validate as fv
-from esphome.components import binary_sensor, esp32, sensor, text_sensor
+from esphome.components import binary_sensor, esp32, ota, sensor, text_sensor
+from esphome.core import HexInt
 from esphome.const import (
     CONF_DISABLED_BY_DEFAULT,
     CONF_ID,
@@ -25,6 +26,7 @@ from esphome.const import (
     DEVICE_CLASS_ENERGY,
     DEVICE_CLASS_MONETARY,
     DEVICE_CLASS_POWER,
+    DEVICE_CLASS_PROBLEM,
     DEVICE_CLASS_VOLTAGE,
     ENTITY_CATEGORY_DIAGNOSTIC,
     STATE_CLASS_MEASUREMENT,
@@ -81,8 +83,10 @@ CONF_MODULES_TOTAL = "modules_total"
 CONF_MODULES_ONLINE = "modules_online"
 CONF_NODES_TOTAL = "nodes_total"
 CONF_NODES_ONLINE = "nodes_online"
+CONF_MODULE_MISSING = "module_missing"
+CONF_NODE_OFFLINE = "node_offline"
 _COUNT = dict(accuracy_decimals=0, entity_category=ENTITY_CATEGORY_DIAGNOSTIC, state_class=STATE_CLASS_MEASUREMENT)
-UNIT_WATT_HOURS = "Wh"
+UNIT_KILOWATT_HOURS = "kWh"   # HA Energy convention; the core counts Wh, the component divides by 1000
 MAX_SLOTS = 64
 
 rbgrid_ns = cg.esphome_ns.namespace("rbgrid")
@@ -93,7 +97,7 @@ _DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".
 
 _POWER = dict(unit_of_measurement=UNIT_WATT, accuracy_decimals=1,
               device_class=DEVICE_CLASS_POWER, state_class=STATE_CLASS_MEASUREMENT)
-_ENERGY = dict(unit_of_measurement=UNIT_WATT_HOURS, accuracy_decimals=1,
+_ENERGY = dict(unit_of_measurement=UNIT_KILOWATT_HOURS, accuracy_decimals=3,
                device_class=DEVICE_CLASS_ENERGY, state_class=STATE_CLASS_TOTAL_INCREASING)
 
 _CURRENT = dict(unit_of_measurement=UNIT_AMPERE, accuracy_decimals=3,
@@ -117,12 +121,13 @@ SLOT_SCHEMA = cv.Schema(
 
 
 def _money(currency, total):
-    """Money: monetary + `total` for lifetime figures (HA refuses total_increasing for monetary); the day figures
-    restart at midnight and ESPHome has no last_reset, so they are total_increasing without a device class."""
+    """Money: monetary + `total` for lifetime figures (HA refuses total_increasing for monetary). The day figures
+    restart at midnight and ESPHome has no last_reset, so they are monetary with no state class: HA and an assistant
+    read them as money, and long-term statistics come from the lifetime figures (the Energy dashboard uses those)."""
     if total:
         return dict(unit_of_measurement=currency, accuracy_decimals=4,
                     device_class=DEVICE_CLASS_MONETARY, state_class=STATE_CLASS_TOTAL)
-    return dict(unit_of_measurement=currency, accuracy_decimals=4, state_class=STATE_CLASS_TOTAL_INCREASING)
+    return dict(unit_of_measurement=currency, accuracy_decimals=4, device_class=DEVICE_CLASS_MONETARY)
 
 
 def _system_schema(config):
@@ -222,7 +227,7 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(RBgridComponent),
             cv.Optional(CONF_RBGRID_PATH, default=_DEFAULT_ROOT): cv.string,
-            cv.Optional(CONF_NVS_PARTITION, default="rbnvs"): cv.string,
+            cv.Optional(CONF_NVS_PARTITION, default="nvs"): cv.string,
             cv.Optional(CONF_POWER): sensor.sensor_schema(**_POWER),
             cv.Optional(CONF_ENERGY_IN): sensor.sensor_schema(**_ENERGY),
             cv.Optional(CONF_ENERGY_OUT): sensor.sensor_schema(**_ENERGY),
@@ -245,6 +250,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_MODULES_ONLINE): sensor.sensor_schema(**_COUNT),
             cv.Optional(CONF_NODES_TOTAL): sensor.sensor_schema(**_COUNT),
             cv.Optional(CONF_NODES_ONLINE): sensor.sensor_schema(**_COUNT),
+            # problem states for HA and assistants (the events stay the edges): any module / any paired node missing
+            cv.Optional(CONF_MODULE_MISSING): binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_PROBLEM),
+            cv.Optional(CONF_NODE_OFFLINE): binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_PROBLEM),
             cv.Optional(CONF_EVENTS, default=True): cv.boolean,
             cv.Optional(CONF_CONFIG_VERSION): text_sensor.text_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
             cv.Optional(CONF_TIME_VALID): binary_sensor.binary_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
@@ -271,6 +279,8 @@ FINAL_VALIDATE_SCHEMA = _final_validate
 
 
 async def to_code(config):
+    # the hub's own update (ESPHome OTA) stops a node firmware transfer that still uses the passive app slot
+    ota.request_ota_state_listeners()
     # RBgrid's partition table, unless the YAML gives its own (`esp32: partitions:` wins): a config adopted from the
     # package then needs no partitions file next to it.
     esp32.add_extra_build_file("partitions.csv", Path(os.path.dirname(os.path.abspath(__file__))) / "partitions_rbgrid.csv")
@@ -284,6 +294,20 @@ async def to_code(config):
     for key in ("RBGRID_IF_WIFI", "RBGRID_IF_HTTP", "RBGRID_IF_MQTT", "RBGRID_IF_MDNS", "RBGRID_IF_SNTP"):
         esp32.add_idf_sdkconfig_option(f"CONFIG_{key}", False)
     esp32.add_idf_sdkconfig_option("CONFIG_RBGRID_NVS_PARTITION", config[CONF_NVS_PARTITION])
+    # The standalone hub's flash layout (partitions_rbgrid.csv): table at 0x10000 and the same bootloader settings, so
+    # a standalone hub takes this image over the air and an ESPHome hub boots the standalone bootloader unchanged.
+    esp32.add_idf_sdkconfig_option("CONFIG_PARTITION_TABLE_OFFSET", HexInt(0x10000))
+    esp32.add_idf_sdkconfig_option("CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE", True)
+    esp32.add_idf_sdkconfig_option("CONFIG_BOOTLOADER_RESERVE_RTC_MEM", True)
+    esp32.add_idf_sdkconfig_option("CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC", True)
+    esp32.add_idf_sdkconfig_option("CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_IN_CRC", True)
+    esp32.add_idf_sdkconfig_option("CONFIG_BOOTLOADER_CUSTOM_RESERVE_RTC_SIZE", HexInt(0x1024))
+    esp32.add_idf_sdkconfig_option("CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP", True)
+    if config[CONF_NVS_PARTITION] == "nvs":
+        # a hub coming from ESPHome 1.2.0 (USB flash) had RBgrid's NVS at 0xA20000: copied over once on the first start
+        cg.add_define("RBGRID_IMPORT_OLD_RBNVS")
+    # ESPHome 1.2.0 images wrote v3 history under a marker of 4: the core migrates that region on the first start
+    esp32.add_idf_sdkconfig_option("CONFIG_RBGRID_STATS_ESPHOME_V3_MARKER", True)
     esp32.add_idf_sdkconfig_option("CONFIG_RBGRID_PANIC_FORENSICS", False)   # ESPHome wraps esp_panic_handler itself
     # rbAmp poll above ESPHome's loopTask (core 1, priority 1): metering cadence never waits for publishing
     esp32.add_idf_sdkconfig_option("CONFIG_RBGRID_POLL_TASK_PRIORITY", 5)
@@ -332,6 +356,8 @@ async def to_code(config):
             s = await text_sensor.new_text_sensor(config[key])
             cg.add(getattr(var, setter)(s))
     for key, setter in ((CONF_TIME_VALID, "set_time_valid_sensor"),
+                        (CONF_MODULE_MISSING, "set_module_missing_sensor"),
+                        (CONF_NODE_OFFLINE, "set_node_offline_sensor"),
                         (CONF_TARIFF_PLACEHOLDER, "set_tariff_placeholder_sensor"),
                         (CONF_EXTERNAL_PRICE, "set_external_price_sensor")):
         if key in config:

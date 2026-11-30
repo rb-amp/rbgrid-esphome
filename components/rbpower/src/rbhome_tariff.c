@@ -57,7 +57,7 @@
 static rbpower_tariff_global_config_t g_tariff_global_config = {0};
 
 /** @brief Currently active tariff plan (default plan at init, replaced by the builder). Not lock-protected. */
-rbpower_tariff_plan_t g_current_tariff_plan = {0};
+EXT_RAM_BSS_ATTR rbpower_tariff_plan_t g_current_tariff_plan;   /* PSRAM; zeroed as .bss */
 
 // Extended tariff calendar
 /* g_tariff_calendar (rbpower_tariff_calendar_extended_t, ~22 KB) removed — it was write-only
@@ -100,7 +100,7 @@ void rbpower_tariff_set_test_time(int64_t unix_s) { g_tariff_test_time_override_
  * the credit balance down first, so the BILLABLE net import is reduced. Kept SEPARATE from the
  * per-15min gross cost (which stays as-validated) — net-metering is a billing-period overlay, settled
  * at the month boundary. The per-period gross cost is unchanged; net-metering is reported alongside. */
-static struct {
+EXT_RAM_BSS_ATTR static struct {
     double period_consumed_kwh;          // import accumulated this billing period (kWh)
     double period_supplied_kwh;          // export accumulated this billing period (kWh)
     double credit_balance_kwh;           // carried-over credit bank (kWh)
@@ -466,6 +466,103 @@ static esp_err_t create_test_day_night_tariff_plan(rbpower_tariff_plan_t* plan)
     return ESP_OK;
 }
 
+#if RBGRID_STATS_TIME_SCALE > 1
+/* COMPREHENSIVE TEST tariff plan (used only in the accelerated test build, RBGRID_STATS_TIME_SCALE>1)
+ * to exercise the FULL calendar logic in minutes: TOU night/day, an EVENING-PEAK overlap,
+ * a WEEKEND zone (Sat/Sun) and a HOLIDAY zone — each with distinct buy + feed-in rates. Combined with
+ * the scale-aware tariff clock (virtual time advances ×scale), a test run can validate zone transitions,
+ * weekend/holiday variation, and feed-in pricing without waiting real days. Production uses the simple
+ * day/night default (this function is not selected when scale==1). Holidays are set separately. */
+static esp_err_t create_comprehensive_test_tariff_plan(rbpower_tariff_plan_t* plan)
+{
+    if (!plan) return ESP_ERR_INVALID_ARG;
+    memset(plan, 0, sizeof(rbpower_tariff_plan_t));
+
+    strncpy(plan->plan_name, "TEST Comprehensive", sizeof(plan->plan_name) - 1);
+    strncpy(plan->provider_name, "Bench", sizeof(plan->provider_name) - 1);
+    plan->plan_type = RBPOWER_TARIFF_PLAN_MULTI_ZONE;
+
+    // [0] NIGHT 23:00–07:00 — cheap
+    rbpower_tariff_zone_t* z = &plan->zones[0];
+    z->zone_id = RBPOWER_TARIFF_ZONE_NIGHT; strncpy(z->zone_name, "Night", sizeof(z->zone_name)-1);
+    z->rate_buying_per_kwh = 0.20f; z->rate_selling_per_kwh = 0.12f; z->net_metering_ratio = 0.6f;
+    z->base_multiplier = z->seasonal_multiplier = z->critical_peak_multiplier = 1.0f;
+    z->conditions[0].condition_type = RBPOWER_TARIFF_CONDITION_TIME_RANGE;
+    z->conditions[0].params.time_range.start_hour = 23; z->conditions[0].params.time_range.end_hour = 7;
+    z->conditions[0].params.time_range.spans_midnight = true;
+    z->conditions[0].is_active = true; z->conditions[0].priority = 10;
+    z->conditions_count = 1; z->conditions_and_logic = true; z->unlimited_energy = true; z->is_enabled = true;
+
+    // [1] DAY 07:00–23:00 — standard
+    z = &plan->zones[1];
+    z->zone_id = RBPOWER_TARIFF_ZONE_DAY; strncpy(z->zone_name, "Day", sizeof(z->zone_name)-1);
+    z->rate_buying_per_kwh = 0.30f; z->rate_selling_per_kwh = 0.12f; z->net_metering_ratio = 0.67f;
+    z->base_multiplier = z->seasonal_multiplier = z->critical_peak_multiplier = 1.0f;
+    z->conditions[0].condition_type = RBPOWER_TARIFF_CONDITION_TIME_RANGE;
+    z->conditions[0].params.time_range.start_hour = 7; z->conditions[0].params.time_range.end_hour = 23;
+    z->conditions[0].is_active = true; z->conditions[0].priority = 5;
+    z->conditions_count = 1; z->conditions_and_logic = true; z->unlimited_energy = true; z->is_enabled = true;
+
+    // [2] EVENING PEAK 18:00–21:00 — expensive, overlaps DAY, higher priority to win the slot
+    z = &plan->zones[2];
+    z->zone_id = RBPOWER_TARIFF_ZONE_EVENING_PEAK; strncpy(z->zone_name, "Peak", sizeof(z->zone_name)-1);
+    z->rate_buying_per_kwh = 0.45f; z->rate_selling_per_kwh = 0.12f; z->net_metering_ratio = 0.5f;
+    z->base_multiplier = z->seasonal_multiplier = z->critical_peak_multiplier = 1.0f;
+    z->conditions[0].condition_type = RBPOWER_TARIFF_CONDITION_TIME_RANGE;
+    z->conditions[0].params.time_range.start_hour = 18; z->conditions[0].params.time_range.end_hour = 21;
+    z->conditions[0].is_active = true; z->conditions[0].priority = 50;
+    z->conditions_count = 1; z->conditions_and_logic = true; z->unlimited_energy = true; z->is_enabled = true;
+
+    // [3] WEEKEND (Sat/Sun) — flat cheap, overrides TOU on weekends
+    z = &plan->zones[3];
+    z->zone_id = RBPOWER_TARIFF_ZONE_WEEKEND; strncpy(z->zone_name, "Weekend", sizeof(z->zone_name)-1);
+    z->rate_buying_per_kwh = 0.15f; z->rate_selling_per_kwh = 0.10f; z->net_metering_ratio = 0.6f;
+    z->base_multiplier = z->seasonal_multiplier = z->critical_peak_multiplier = 1.0f;
+    z->conditions[0].condition_type = RBPOWER_TARIFF_CONDITION_WEEKEND;
+    z->conditions[0].is_active = true; z->conditions[0].priority = 80;
+    z->conditions_count = 1; z->conditions_and_logic = true; z->unlimited_energy = true; z->is_enabled = true;
+
+    // [4] HOLIDAY — cheapest, highest priority (overrides everything on a configured holiday)
+    z = &plan->zones[4];
+    z->zone_id = RBPOWER_TARIFF_ZONE_HOLIDAY; strncpy(z->zone_name, "Holiday", sizeof(z->zone_name)-1);
+    z->rate_buying_per_kwh = 0.10f; z->rate_selling_per_kwh = 0.10f; z->net_metering_ratio = 0.6f;
+    z->base_multiplier = z->seasonal_multiplier = z->critical_peak_multiplier = 1.0f;
+    z->conditions[0].condition_type = RBPOWER_TARIFF_CONDITION_HOLIDAY;
+    z->conditions[0].is_active = true; z->conditions[0].priority = 90;
+    z->conditions_count = 1; z->conditions_and_logic = true; z->unlimited_energy = true; z->is_enabled = true;
+
+    plan->active_zones_count = 5;
+    plan->default_zone_id = RBPOWER_TARIFF_ZONE_DAY;
+    strncpy(plan->currency_code, "EUR", sizeof(plan->currency_code)-1);
+    strncpy(plan->region_code, "EU", sizeof(plan->region_code)-1);
+    plan->vat_percent = 21.0f; plan->energy_tax_per_kwh = 0.0025f;
+    plan->grid_usage_fee_per_kwh = 0.015f; plan->renewable_levy_per_kwh = 0.0065f;
+    plan->net_metering_enabled = true; plan->net_metering_default_ratio = 0.7f;
+    plan->net_metering_period = RBPOWER_STAT_PERIOD_MONTHLY;
+    plan->carry_over_credits = true; plan->max_credit_carry_over_kwh = 1000.0f;  // bank earned credits across periods (else settle would zero credit_bal)
+    // Progressive block tiers (opt-in; default OFF — enable with `progmode 1` to test in
+    // isolation). Thresholds sized for injected test magnitudes (Wh-scale) so cumulative monthly
+    // import crosses tiers within a short session: ×1.0 → ×1.2 → ×1.5 → ×2.0.
+    plan->progressive_config.is_enabled = false;
+    plan->progressive_config.tiers_count = 4;
+    plan->progressive_config.calculation_period = RBPOWER_STAT_PERIOD_MONTHLY;
+    plan->progressive_config.reset_monthly = true; plan->progressive_config.reset_day = 1;
+    plan->progressive_config.tiers[0].threshold_kwh = 0.00f; plan->progressive_config.tiers[0].rate_multiplier = 1.0f; plan->progressive_config.tiers[0].use_multiplier = true;
+    plan->progressive_config.tiers[1].threshold_kwh = 0.10f; plan->progressive_config.tiers[1].rate_multiplier = 1.2f; plan->progressive_config.tiers[1].use_multiplier = true;
+    plan->progressive_config.tiers[2].threshold_kwh = 0.20f; plan->progressive_config.tiers[2].rate_multiplier = 1.5f; plan->progressive_config.tiers[2].use_multiplier = true;
+    plan->progressive_config.tiers[3].threshold_kwh = 0.30f; plan->progressive_config.tiers[3].rate_multiplier = 2.0f; plan->progressive_config.tiers[3].use_multiplier = true;
+    plan->supported_features = RBPOWER_TARIFF_FEATURES_STANDARD;
+    plan->calculation_method = RBPOWER_TARIFF_CALC_TIME_OF_USE;
+    plan->valid_from_timestamp = rbtime_get_unix_timestamp();
+    plan->valid_until_timestamp = plan->valid_from_timestamp + (365ULL * 24 * 3600);
+    plan->plan_version = 1; plan->is_active = true; plan->is_default = true;
+    plan->created_timestamp = plan->last_modified_timestamp = rbtime_get_unix_timestamp();
+    plan->optimization_priority = RBPOWER_TARIFF_PRIORITY_COST;
+
+    ESP_LOGW("RBHOME_TARIFF", "⏩ TEST tariff plan: 5 zones (Night.20/Day.30/Peak.45/Weekend.15/Holiday.10 €/kWh) + feed-in");
+    return ESP_OK;
+}
+#endif // RBGRID_STATS_TIME_SCALE > 1
 
 /**
  * @brief Initialize the tariff configuration of one unit from its role and metric type.
@@ -879,7 +976,16 @@ esp_err_t rbpower_tariff_system_init(void)
     // A valid plan must exist so the cost path uses real TOU rates instead of silently
     // falling back to a flat 0.15 EUR/kWh. The builder (rbpower_tariff_apply_from_builder_safe)
     // overrides this with the user's configured plan when one is pushed.
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* Accelerated TEST build: load the comprehensive 5-zone plan (TOU + peak + weekend + holiday) so
+     * a test run can validate the full calendar logic fast, and arm test holidays. Jan 1 = the virtual
+     * epoch start (1970-01-01) → the HOLIDAY zone is active right at boot under the virtual clock. */
+    esp_err_t plan_err = create_comprehensive_test_tariff_plan(&g_current_tariff_plan);
+    { const uint8_t hol_m[] = {1, 12}; const uint8_t hol_d[] = {1, 25};   // Jan 1, Dec 25
+      rbpower_tariff_set_holidays(hol_m, hol_d, 2); }
+#else
     esp_err_t plan_err = create_test_day_night_tariff_plan(&g_current_tariff_plan);
+#endif
     if (plan_err != ESP_OK) {
         ESP_LOGE("RBHOME_TARIFF", "Failed to create default tariff plan: %d", plan_err);
         return plan_err;
@@ -1900,7 +2006,16 @@ static void get_current_local_time(struct tm* timeinfo, uint64_t* unix_timestamp
         if (rbgrid_localtime_r(&ovr, &ovr_tm)) memcpy(timeinfo, &ovr_tm, sizeof(struct tm));
         return;
     }
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* Accelerated TEST mode: use the SAME virtual clock as the stats boundary dispatcher
+     * (uptime × scale, anchored at boot = epoch 0). This makes the tariff CALENDAR advance at the
+     * accelerated rate too, so zone transitions (TOU day/night), weekend (virtual Sat/Sun) and holiday
+     * (virtual MM-DD) become testable in MINUTES. Production (scale=1) uses real SNTP time
+     * for correct billing. NOTE: epoch 0 = 1970-01-01 (a Thursday) → virtual weekend ≈ days 2-3. */
+    *unix_timestamp = (uint64_t)esp_timer_get_time() * RBGRID_STATS_TIME_SCALE / 1000000ULL;
+#else
     *unix_timestamp = rbtime_get_unix_timestamp();
+#endif
     time_t current_time = (time_t)(*unix_timestamp);
 
     // Local time WITH DST via the C library: rbtime sets the TZ env var from the

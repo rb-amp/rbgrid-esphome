@@ -309,7 +309,11 @@ void rbstats_migrate_notify_image_valid(void)
  * keep uptime timestamps BY DESIGN (virtual clock), so the gate is off there. */
 bool rbstats_time_unsynced_gate(void)
 {
+#if RBGRID_STATS_TIME_SCALE > 1
+    return false;
+#else
     return time(NULL) <= 1600000000;   /* same validity rule as store_period_to_flash_sync */
+#endif
 }
 
 /* The SNTP notification runs in the lwIP tcpip thread (3 KB stack): flushing up to the whole queue there

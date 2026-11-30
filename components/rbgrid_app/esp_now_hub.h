@@ -31,11 +31,11 @@ extern "C" {
  * registered as standard config sensor units at boot. */
 /** @brief Maximum number of nodes in the registry. */
 #define ESPNOW_REG_MAX_NODES 6
-/** @brief Maximum number of measurement channels per node. */
-#define ESPNOW_REG_MAX_CH    4
-/** @brief Registry file format version. v2 added node flags; a blob with another version is discarded on load
- *  (the nodes must be paired again). */
-#define ESPNOW_REG_VERSION   2          /* v2 added node flags; an older blob is discarded on load (re-pair) */
+/** @brief Maximum number of measurement channels per node (Node 2: up to 16 inputs; was 4 up to registry v2). */
+#define ESPNOW_REG_MAX_CH    16
+/** @brief Registry file format version. v2 added node flags; v3 = 16 channels per node. A v2 blob is converted on
+ *  load (pairings kept); any other version is discarded (the nodes must be paired again). */
+#define ESPNOW_REG_VERSION   3
 /** @brief espnow_reg_node_t::flags bit 0: node disabled by the user (persists across reboot). */
 #define ESPNOW_REG_FLAG_DISABLED 0x01   /* node->flags bit0: user-disabled (persists across reboot) */
 /** @brief One registered node channel. */
@@ -181,6 +181,10 @@ void     esp_now_hub_node_counts(int *total, int *online);
  *        online/disabled state, last-seen age (s), sync health and per-channel unit presence.
  * @return malloc'd JSON string that the caller must free(), or NULL on allocation failure.
  */
+esp_err_t esp_now_hub_node_ota_begin(const uint8_t mac[6], uint32_t size);   /* node OTA: erase the hub's passive slot */
+esp_err_t esp_now_hub_node_ota_write(const void *data, uint32_t len);         /* node OTA: append uploaded image bytes */
+esp_err_t esp_now_hub_node_ota_finish(void);                                  /* node OTA: hash it and start sending */
+void      esp_now_hub_hub_ota_state(bool active);   /* the hub's own update starts/ends: a node transfer using the passive slot stops */
 char    *esp_now_hub_status_json(void);                              /* malloc'd status+health JSON; caller free()s */
 /** @brief (Re)publish the HA "Online" connectivity sensor and current state of every registered node. Call
  *         from the HA discovery task on each MQTT (re)connect; paced at 20 ms per node. */

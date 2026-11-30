@@ -62,6 +62,7 @@
 #include "rbevlog.h"               // on-hub event log + remote console verbs (for OTA-only hubs)
 extern "C" void modfw_register_http(void);   // main/modfw.c — STD module firmware update over the hub
 extern "C" char *rbi2c_action(const cJSON *req, int *status);   // rbi2c_cmd.c — I2C fleet actions (HTTP + cmd channel)
+#include "rbled.h"   // status LEDs (green / red)
 extern "C" void rbi2c_register_http(void);   // main/rbi2c_api.c — I2C buses / module address API
 #include "esp_system.h"
 #include "rbhome_types.h"          // rbpower_get_unit_200ms_data for the `unit` verb
@@ -82,6 +83,7 @@ extern "C" void esp_task_wdt_isr_user_handler(void)
 #include "rbpower_lifetime_api.h"  // etstat verb: et totalizers + restore-src
 #include "esp_mac.h"               // esp_read_mac — mdns hostname rbgrid-<mac4>
 #include "esp_app_desc.h"          // fw version in the _rbgrid._tcp TXT record
+#include "rbllm.h"                // LLM protocol: hub id + proto in the TXT record, events reader
 #include "rbtelemetry.h"
 #include "rbmqtt.h"
 #include "esp_mac.h"
@@ -109,6 +111,7 @@ extern "C" void esp_task_wdt_isr_user_handler(void)
 #include "rbstats_v4_types.h"     // statmeta: raw v4 record view (set_meta check)
 #include "rbstorage_transfer_types.h"   /* rbpower_electrical_transfer_t — stattest known-record */
 #include "external_flash_config.h"
+#include "rbstorage_media.h"
 
 //#include "rbpower_console.h"
 
@@ -164,6 +167,19 @@ extern "C" void esp_task_wdt_isr_user_handler(void)
 #endif
 
 static const char* TAG = "RB-APP";
+/** A rename (hub page, LLM) updates the mDNS announce's TXT name, so discovery and the manifest agree. */
+static void app_mdns_rename(void)
+{
+    char nm[48];
+    rbgrid_core_hub_name(nm, sizeof(nm));
+    ESP_LOGI(TAG, "hub name -> '%s' (no mDNS announce in this build)", nm);
+}
+/** Status-LED probe: what lives above rbpower (modules, ESP-NOW pairing window). */
+static void app_led_probe(rbled_app_state_t *o)
+{
+    rbamp_bridge_led_counts(&o->configured, &o->online, &o->missing, &o->module_ota);
+    o->espnow_pairing = esp_now_hub_pairing_open();
+}
 
 /* AP password: the setup password from provisioning (ap_provision.h, RBGRID_AP_SETUP_PASSWORD)
  * until the USER sets their own (POST /api/system/ap → NVS rbwifi/ap_pw_user). The hub never generates or changes it
@@ -346,6 +362,7 @@ static void ota_report_rollback(void)
         rbpower_diag_printf("FAIL ota: ROLLED BACK — image in '%s' (elf %s) did not confirm; running '%s'",
                             bad->label, sha, run ? run->label : "?");
         nvs_set_str(h, "rb_seen", sha);
+        rbled_flag_rollback();    /* R8 on the red LED until acknowledged (or 24 h) */
         nvs_commit(h);
     }
     nvs_close(h);
@@ -820,9 +837,9 @@ static rbpower_extended_config_t* app_core_init(void)
     ESP_LOGI(TAG, "Initializing JSON module early for storage tests...");
     static rbgrid_json_context_t json_ctx = {};
     rbgrid_json_device_info_t json_info = {
-        .device_id = "ESP32-RBGrid-001",
-        .device_name = "RBGrid Storage Test",
-        .location = "Test Location",
+        .device_id = "RBgrid",
+        .device_name = "RBgrid",
+        .location = "",
         .timezone = "UTC",
     };
     rbgrid_json_init(&json_ctx, &json_info);
@@ -973,8 +990,7 @@ static rbpower_extended_config_t* app_core_init(void)
     // base_hardware_config->external_flash_config = &external_flash_config;  // DEPRECATED - now using consolidated Flash manager
 
     // Set Flash status flag for rbpower modules
-    // Note: external_flash_is_available() checks both initialized AND otp_validated
-    // For development/testing, we check only if config is mounted (Flash is physically working)
+    // The config LittleFS (internal) is the storage health signal here.
     if (external_flash_is_config_mounted()) {
         base_hardware_config->external_flash.status.initialized = true;
         ESP_LOGI(TAG, "External Flash status set: initialized = true (config mounted)");
@@ -1129,6 +1145,9 @@ static rbpower_extended_config_t* app_core_init(void)
     // Configure auto-start measurements (default true)
     extended_config->auto_start_measurements = true;  // Automatically start measurements after initialization
     
+    // Every point gets a slug (the legacy default points are built without one)
+    (void)rbgrid_config_backfill_points(config_handle);
+
     // Pass units array created through API functions
     extended_config->units_config.predefined_units = config_ctx->units_array;
     extended_config->units_config.predefined_units_count = config_ctx->units_count;
@@ -1201,6 +1220,7 @@ static rbpower_extended_config_t* app_core_init(void)
     rbpower_err_t power_err = rbpower_init_extended(extended_config);
     if (power_err != RBPOWER_OK) {
         ESP_LOGE("MAIN", "Failed to initialize extended rbpower: %d", power_err);
+        rbpower_diag_printf("FAIL core init: extended init %d", (int)power_err);
         ESP_LOGW("MAIN", "Continuing with limited functionality");
     }
 
@@ -1241,8 +1261,8 @@ static void app_ifaces_start(rbpower_extended_config_t* extended_config, bool wi
             // Update device info if needed
             g_json_ctx->device_info.device_id[0] = '\0';
             strlcpy(g_json_ctx->device_info.device_id, "rbgrid_main_001", sizeof(g_json_ctx->device_info.device_id));
-            strlcpy(g_json_ctx->device_info.device_name, "MainPowerUnit", sizeof(g_json_ctx->device_info.device_name));
-            strlcpy(g_json_ctx->device_info.location, "Main Panel", sizeof(g_json_ctx->device_info.location));
+            strlcpy(g_json_ctx->device_info.device_name, "RBgrid", sizeof(g_json_ctx->device_info.device_name));
+            g_json_ctx->device_info.location[0] = '\0';
         }
 /*
         // Save units configuration to Flash
@@ -1319,6 +1339,7 @@ static void app_core_start(void)
 
         esp_err_t rbamp_err = rbamp_bridge_start(&rbamp_cfg);
         ESP_LOGI("MAIN", "rbAmp bridge start: %s", esp_err_to_name(rbamp_err));
+        rbled_start(app_led_probe, rbamp_bridge_gpio_in_use);   /* after the fleet config: an I2C pin keeps its LED undriven */
         /* Auto-collect rbAmp periods on the rbpower 15-min boundary (every build — energy statistics depend on it). */
         rbpower_register_period_boundary_cb(rbgrid_rbamp_period_cb);
         ESP_LOGI("MAIN", "rbAmp auto 15-min period collection armed");
@@ -1334,6 +1355,7 @@ static bool rbgrid_boot(bool hosted) {
     /* factory reset (POST /api/system/factory-reset) runs here, before NVS and the config file system open */
     const bool factory_reset_done = rbgrid_core_factory_reset_at_boot();
     rbevlog_init();   /* event log ring + diag log sink: before the first diag line */
+    if (hosted) rbevlog_watch_wifi();   /* the host owns Wi-Fi: its outages still reach the event log (and its files) */
     if (factory_reset_done) rbpower_diag_printf("factory reset carried out at boot — starting as on first boot");
 
 
@@ -1344,6 +1366,11 @@ static bool rbgrid_boot(bool hosted) {
     const bool wifi_initialized = app_net_init();
     rbpower_extended_config_t* extended_config = app_core_init();
     if (!extended_config) return false;
+    {   /* hubs set up before 1.3.0 saved the placeholder labels "Default" / "Unknown": they read as unset */
+        if (extended_config->home_name && !strcmp(extended_config->home_name, "Default")) extended_config->home_name = (char *)"RBgrid";
+        if (extended_config->location && !strcmp(extended_config->location, "Unknown")) extended_config->location = (char *)"";
+        rbgrid_core_set_rename_cb(app_mdns_rename);
+    }
     app_ifaces_start(extended_config, wifi_initialized);
     app_core_start();
     app_espnow_start();
@@ -1387,6 +1414,8 @@ static bool rbgrid_boot(bool hosted) {
         test_period_statistics_api();
 */
     (void)hosted;
+    rbled_start(app_led_probe, rbamp_bridge_gpio_in_use);   /* no-op when already started with the fleet */
+    rbled_boot_done();
     return true;
 }
 

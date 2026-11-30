@@ -21,6 +21,16 @@ static const char* TAG = "RBSTORAGE_TRANSFER";
 /**
  * @brief Transfer-structure (on-flash record) size for each data type, bytes
  */
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+/* v4 on-flash records: common 11-byte header + payload. */
+const uint16_t RBPOWER_TRANSFER_SIZES[RBPOWER_DATA_TYPE_MAX] = {
+    [RBPOWER_DATA_TYPE_ELECTRICAL] = sizeof(rbstats_electrical_v4_t),        // 41
+    [RBPOWER_DATA_TYPE_ENERGY]     = sizeof(rbstats_energy_v4_t),            // 43
+    [RBPOWER_DATA_TYPE_ECONOMICS]  = sizeof(rbstats_econ_v4_t),              // 31
+    [RBPOWER_DATA_TYPE_QUALITY]    = sizeof(rbpower_quality_transfer_t),     // unused (0 sectors)
+    [RBPOWER_DATA_TYPE_DIRECTION]  = sizeof(rbpower_direction_transfer_t)    // unused (0 sectors)
+};
+#else
 const uint16_t RBPOWER_TRANSFER_SIZES[RBPOWER_DATA_TYPE_MAX] = {
     [RBPOWER_DATA_TYPE_ELECTRICAL] = sizeof(rbpower_electrical_transfer_t),  // 32 bytes (with min/max envelope)
     [RBPOWER_DATA_TYPE_ENERGY]     = sizeof(rbpower_energy_transfer_t),      // 16 bytes
@@ -28,11 +38,23 @@ const uint16_t RBPOWER_TRANSFER_SIZES[RBPOWER_DATA_TYPE_MAX] = {
     [RBPOWER_DATA_TYPE_QUALITY]    = sizeof(rbpower_quality_transfer_t),     // 8 bytes
     [RBPOWER_DATA_TYPE_DIRECTION]  = sizeof(rbpower_direction_transfer_t)    // 32 bytes
 };
+#endif
 
 /**
  * @brief Logical ring-buffer capacity per period, records (public, for the API)
  * This is the number of records guaranteed to be available through the API.
  */
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+/* v4 retention (see the sizing note in rbstats_v4_types.h).
+ * DAY=400 decouples the ring from the MONTH window (MONTH aggregation filters DAY records by bucket). */
+const uint32_t RBPOWER_RECORDS_COUNT[RBPOWER_PERIOD_MAX] = {
+    [RBPOWER_PERIOD_HOUR]  = RBSTATS_V4_RECORDS_HOUR,
+    [RBPOWER_PERIOD_DAY]   = RBSTATS_V4_RECORDS_DAY,
+    [RBPOWER_PERIOD_WEEK]  = RBSTATS_V4_RECORDS_WEEK,
+    [RBPOWER_PERIOD_MONTH] = RBSTATS_V4_RECORDS_MONTH,
+    [RBPOWER_PERIOD_YEAR]  = RBSTATS_V4_RECORDS_YEAR,
+};
+#else
 const uint32_t RBPOWER_RECORDS_COUNT[RBPOWER_PERIOD_MAX] = {
     [RBPOWER_PERIOD_HOUR]  = 1440, // 60 days × 24 hours — retention grown using the sectors freed by
                                    //   the quality/direction removal. HOUR's
@@ -44,6 +66,7 @@ const uint32_t RBPOWER_RECORDS_COUNT[RBPOWER_PERIOD_MAX] = {
     [RBPOWER_PERIOD_MONTH] = 24,   // 2 years × 12 months — also the YEAR-aggregation child count.
     [RBPOWER_PERIOD_YEAR]  = 5     // 5 years
 };
+#endif
 
 /**
  * @brief Number of 4 KB flash sectors for each period + data type combination
@@ -52,6 +75,17 @@ const uint32_t RBPOWER_RECORDS_COUNT[RBPOWER_PERIOD_MAX] = {
  *
  * Layout: [period][data_type] = number_of_sectors
  */
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+/* v4 sectors: ceil(retention / floor(4080/size)) + 1 wrap-reserve. 80 data sectors = 320 KB/slot
+ * (RBPOWER_SLOT_SIZE_KB 320). econ gains a YEAR ring (contract: economics for every period). */
+const uint8_t RBPOWER_BUFFER_SECTORS[RBPOWER_PERIOD_MAX][RBPOWER_DATA_TYPE_MAX] = {
+    [RBPOWER_PERIOD_HOUR]  = { [RBPOWER_DATA_TYPE_ELECTRICAL] = 16, [RBPOWER_DATA_TYPE_ENERGY] = 17, [RBPOWER_DATA_TYPE_ECONOMICS] = 12 },
+    [RBPOWER_PERIOD_DAY]   = { [RBPOWER_DATA_TYPE_ELECTRICAL] =  6, [RBPOWER_DATA_TYPE_ENERGY] =  6, [RBPOWER_DATA_TYPE_ECONOMICS] =  5 },
+    [RBPOWER_PERIOD_WEEK]  = { [RBPOWER_DATA_TYPE_ELECTRICAL] =  2, [RBPOWER_DATA_TYPE_ENERGY] =  2, [RBPOWER_DATA_TYPE_ECONOMICS] =  2 },
+    [RBPOWER_PERIOD_MONTH] = { [RBPOWER_DATA_TYPE_ELECTRICAL] =  2, [RBPOWER_DATA_TYPE_ENERGY] =  2, [RBPOWER_DATA_TYPE_ECONOMICS] =  2 },
+    [RBPOWER_PERIOD_YEAR]  = { [RBPOWER_DATA_TYPE_ELECTRICAL] =  2, [RBPOWER_DATA_TYPE_ENERGY] =  2, [RBPOWER_DATA_TYPE_ECONOMICS] =  2 },
+};
+#else
 const uint8_t RBPOWER_BUFFER_SECTORS[RBPOWER_PERIOD_MAX][RBPOWER_DATA_TYPE_MAX] = {
     // HOUR period (1440 records = 60 days; retention grown via the quality/direction-freed sectors)
     [RBPOWER_PERIOD_HOUR] = {
@@ -94,6 +128,7 @@ const uint8_t RBPOWER_BUFFER_SECTORS[RBPOWER_PERIOD_MAX][RBPOWER_DATA_TYPE_MAX] 
         [RBPOWER_DATA_TYPE_DIRECTION]  = 0   // Not used for YEAR
     }
 };
+#endif
 
 /**
  * @brief Data type names

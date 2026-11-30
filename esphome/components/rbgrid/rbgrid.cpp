@@ -27,6 +27,14 @@ extern "C" {
 #include "rbdynprice.h"  // dynamic prices: HA is a provider here
 }
 #include "freertos/queue.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "esp_partition.h"
+#include "esp_flash.h"
+#include "esp_rom_crc.h"
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
 #ifdef USE_API
 #include "esphome/components/api/api_server.h"
 #endif
@@ -35,6 +43,9 @@ namespace esphome {
 namespace rbgrid {
 
 static const char *const TAG = "rbgrid";
+// Read by the standalone RBgrid firmware (1.3.1+) before it accepts this image for a switch to ESPHome: only images that
+// carry the standalone hub's flash layout may replace it over the air. Printed in dump_config, so it stays linked.
+extern "C" const char RBGRID_ESPHOME_LAYOUT_TAG[] = "RBGRID-ESPHOME-LAYOUT:standalone-v1";
 static constexpr uint32_t CONFIRM_AFTER_MS = 60000;   // same grace as the standalone firmware
 static constexpr int MAX_POINTS = 64;
 static const char *const SLOT_MAP_FILE = "/esphome_slots.json";
@@ -150,8 +161,138 @@ static void start_task(void *) {
   vTaskDelete(nullptr);
 }
 
+#ifdef RBGRID_IMPORT_OLD_RBNVS
+// ESPHome 1.2.0 kept RBgrid's NVS in its own partition at 0xA20000 (0x20000). From 1.3.1 this build uses the standalone
+// hub's layout (that region is `storage` now) and the default NVS. A hub reflashed from 1.2.0 over USB still has the old
+// NVS pages there: copy their entries into the default NVS once, before the core starts. Pages are recognised by
+// their header CRC, so a standalone hub's web-app files or an erased region are left alone.
+static constexpr uint32_t OLD_RBNVS_ADDR = 0xA20000, OLD_RBNVS_SIZE = 0x20000;
+
+static bool old_rbnvs_has_pages() {
+  for (uint32_t off = 0; off < OLD_RBNVS_SIZE; off += 0x1000) {
+    uint8_t h[32];
+    if (esp_flash_read(esp_flash_default_chip, h, OLD_RBNVS_ADDR + off, sizeof(h)) != ESP_OK) return false;
+    uint32_t state, crc;
+    memcpy(&state, h, 4);
+    memcpy(&crc, h + 28, 4);
+    if (state != 0xFFFFFFFEu && state != 0xFFFFFFFCu && state != 0xFFFFFFF8u) continue;   // active / full / freeing
+    if (esp_rom_crc32_le(0xffffffff, h + 4, 24) == crc) return true;
+  }
+  return false;
+}
+
+static int copy_nvs_entry(const char *src, const nvs_entry_info_t &e) {
+  nvs_handle_t hs, hd;
+  if (nvs_open_from_partition(src, e.namespace_name, NVS_READONLY, &hs) != ESP_OK) return 0;
+  if (nvs_open_from_partition(NVS_DEFAULT_PART_NAME, e.namespace_name, NVS_READWRITE, &hd) != ESP_OK) {
+    nvs_close(hs);
+    return 0;
+  }
+  esp_err_t r = ESP_FAIL;
+  switch (e.type) {
+    case NVS_TYPE_U8: { uint8_t v; if (nvs_get_u8(hs, e.key, &v) == ESP_OK) r = nvs_set_u8(hd, e.key, v); break; }
+    case NVS_TYPE_I8: { int8_t v; if (nvs_get_i8(hs, e.key, &v) == ESP_OK) r = nvs_set_i8(hd, e.key, v); break; }
+    case NVS_TYPE_U16: { uint16_t v; if (nvs_get_u16(hs, e.key, &v) == ESP_OK) r = nvs_set_u16(hd, e.key, v); break; }
+    case NVS_TYPE_I16: { int16_t v; if (nvs_get_i16(hs, e.key, &v) == ESP_OK) r = nvs_set_i16(hd, e.key, v); break; }
+    case NVS_TYPE_U32: { uint32_t v; if (nvs_get_u32(hs, e.key, &v) == ESP_OK) r = nvs_set_u32(hd, e.key, v); break; }
+    case NVS_TYPE_I32: { int32_t v; if (nvs_get_i32(hs, e.key, &v) == ESP_OK) r = nvs_set_i32(hd, e.key, v); break; }
+    case NVS_TYPE_U64: { uint64_t v; if (nvs_get_u64(hs, e.key, &v) == ESP_OK) r = nvs_set_u64(hd, e.key, v); break; }
+    case NVS_TYPE_I64: { int64_t v; if (nvs_get_i64(hs, e.key, &v) == ESP_OK) r = nvs_set_i64(hd, e.key, v); break; }
+    case NVS_TYPE_STR:
+    case NVS_TYPE_BLOB: {
+      size_t len = 0;
+      bool str = e.type == NVS_TYPE_STR;
+      if ((str ? nvs_get_str(hs, e.key, nullptr, &len) : nvs_get_blob(hs, e.key, nullptr, &len)) != ESP_OK) break;
+      void *buf = malloc(len ? len : 1);
+      if (buf == nullptr) break;
+      if ((str ? nvs_get_str(hs, e.key, (char *) buf, &len) : nvs_get_blob(hs, e.key, buf, &len)) == ESP_OK)
+        r = str ? nvs_set_str(hd, e.key, (const char *) buf) : nvs_set_blob(hd, e.key, buf, len);
+      free(buf);
+      break;
+    }
+    default:
+      break;
+  }
+  if (r == ESP_OK) nvs_commit(hd);
+  nvs_close(hd);
+  nvs_close(hs);
+  return r == ESP_OK ? 1 : 0;
+}
+
+static void import_old_rbnvs() {
+  nvs_handle_t m;
+  if (nvs_open("rbesph", NVS_READWRITE, &m) != ESP_OK) return;
+  uint8_t done = 0;
+  if (nvs_get_u8(m, "rbnvs_imp", &done) == ESP_OK && done) {
+    nvs_close(m);
+    return;
+  }
+  int copied = 0, total = 0;
+  if (old_rbnvs_has_pages()) {
+    // The region lies inside `storage`, and IDF refuses to register an overlapping partition: describe it with a
+    // partition record of our own (NVS reads through esp_partition_read, which takes any record).
+    const esp_partition_t *st = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "storage");
+    static esp_partition_t old{};
+    if (st != nullptr && st->address == OLD_RBNVS_ADDR && st->size >= OLD_RBNVS_SIZE) {
+      old = *st;
+      old.size = OLD_RBNVS_SIZE;
+      old.subtype = ESP_PARTITION_SUBTYPE_DATA_NVS;
+      strlcpy(old.label, "rbnvs_old", sizeof(old.label));
+      esp_err_t ie = nvs_flash_init_partition_ptr(&old);
+      if (ie != ESP_OK) ESP_LOGW(TAG, "NVS from ESPHome 1.2.0: init %s", esp_err_to_name(ie));
+      if (ie == ESP_OK) {
+        nvs_iterator_t it = nullptr;
+        esp_err_t r = nvs_entry_find("rbnvs_old", nullptr, NVS_TYPE_ANY, &it);
+        while (r == ESP_OK) {
+          nvs_entry_info_t e;
+          nvs_entry_info(it, &e);
+          total++;
+          copied += copy_nvs_entry("rbnvs_old", e);
+          r = nvs_entry_next(&it);
+        }
+        nvs_release_iterator(it);
+        nvs_flash_deinit_partition("rbnvs_old");
+      }
+    } else {
+      ESP_LOGW(TAG, "NVS from ESPHome 1.2.0: no 'storage' partition at 0x%06x", (unsigned) OLD_RBNVS_ADDR);
+    }
+    ESP_LOGI(TAG, "NVS from ESPHome 1.2.0 (0xA20000): %d of %d entries copied to the default NVS", copied, total);
+  }
+  nvs_set_u8(m, "rbnvs_imp", 1);
+  nvs_commit(m);
+  nvs_close(m);
+}
+#endif
+
+#ifdef USE_WIFI
+// A hub switched over the air from the standalone RBgrid firmware keeps that firmware's NVS: take its saved network
+// once, so the hub comes back on the same Wi-Fi instead of raising the setup access point. A YAML or saved ESPHome
+// network wins (has_sta()).
+static void import_standalone_wifi() {
+  wifi::WiFiComponent *w = wifi::global_wifi_component;
+  if (w == nullptr || w->has_sta()) return;
+  nvs_handle_t h;
+  if (nvs_open("rbwifi", NVS_READONLY, &h) != ESP_OK) return;
+  char ssid[33] = {0}, pass[65] = {0};
+  size_t l1 = sizeof(ssid), l2 = sizeof(pass);
+  bool ok = nvs_get_str(h, "ssid", ssid, &l1) == ESP_OK && ssid[0] != 0;
+  if (ok && nvs_get_str(h, "pass", pass, &l2) != ESP_OK) pass[0] = 0;
+  nvs_close(h);
+  if (!ok) return;
+  ESP_LOGI(TAG, "Wi-Fi: taking over the network saved by the standalone RBgrid firmware");
+  w->save_wifi_sta(ssid, pass);
+  memset(pass, 0, sizeof(pass));
+}
+#endif
+
 void RBgridComponent::setup() {
   this->started_ms_ = millis();
+#ifdef RBGRID_IMPORT_OLD_RBNVS
+  import_old_rbnvs();
+#endif
+#ifdef USE_WIFI
+  import_standalone_wifi();
+#endif
   rbdynprice_set_ha_present(true);   // this build talks to Home Assistant: offer it as a price provider
   if (this->events_) s_ev_q = xQueueCreate(16, sizeof(EvItem));
   if (xTaskCreatePinnedToCore(start_task, "rbgrid_start", 12288, nullptr, 2, nullptr, 0) != pdPASS) {
@@ -161,7 +302,20 @@ void RBgridComponent::setup() {
   }
   if (this->config_version_ != nullptr)
     xTaskCreatePinnedToCore(version_task, "rbgrid_ver", 6144, nullptr, 1, &s_version_task, 0);
+#ifdef USE_OTA_STATE_LISTENER
+  ota::get_global_ota_callback()->add_global_state_listener(this);
+#endif
 }
+
+#ifdef USE_OTA_STATE_LISTENER
+void RBgridComponent::on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *comp) {
+  if (state == ota::OTA_STARTED) {
+    esp_now_hub_hub_ota_state(true);
+  } else if (state == ota::OTA_ERROR || state == ota::OTA_ABORT) {
+    esp_now_hub_hub_ota_state(false);
+  }
+}
+#endif
 
 // ESPHome restarts the chip itself (OTA, restart button/action): leave the same state behind as a planned restart.
 void RBgridComponent::on_shutdown() {
@@ -234,10 +388,11 @@ void RBgridComponent::publish_frame_() {
   rbgrid_core_tariff_now(&tn);
 
   pub_(this->power_, st.p_w);
-  pub_(this->energy_in_, (float) st.e_in_wh);
-  pub_(this->energy_out_, (float) st.e_out_wh);
-  pub_(this->energy_day_in_, (float) st.e_day_in_wh);
-  pub_(this->energy_day_out_, (float) st.e_day_out_wh);
+  // energy in kWh (HA Energy convention); the core counts Wh
+  pub_(this->energy_in_, (float) (st.e_in_wh / 1000.0));
+  pub_(this->energy_out_, (float) (st.e_out_wh / 1000.0));
+  pub_(this->energy_day_in_, (float) (st.e_day_in_wh / 1000.0));
+  pub_(this->energy_day_out_, (float) (st.e_day_out_wh / 1000.0));
   pub_(this->cost_total_, (float) st.cost_total);
   pub_(this->revenue_total_, (float) st.rev_total);
   pub_(this->cost_day_, (float) st.cost_day);
@@ -272,14 +427,16 @@ void RBgridComponent::publish_frame_() {
     ESP_LOGW(TAG, "tariff currency is %s but the money entities are labelled %s (set `currency:` in YAML)", tn.currency,
              this->currency_.c_str());
   }
-  if (this->modules_total_ || this->modules_online_) {
+  if (this->modules_total_ || this->modules_online_ || this->module_missing_) {
     int on = 0, tot = rbamp_bridge_module_counts(&on);
+    if (this->module_missing_) this->module_missing_->publish_state(on < tot);
     if (this->modules_total_ && this->modules_total_->state != tot) this->modules_total_->publish_state(tot);
     if (this->modules_online_ && this->modules_online_->state != on) this->modules_online_->publish_state(on);
   }
-  if (this->nodes_total_ || this->nodes_online_) {
+  if (this->nodes_total_ || this->nodes_online_ || this->node_offline_) {
     int tot = 0, on = 0;
     esp_now_hub_node_counts(&tot, &on);
+    if (this->node_offline_) this->node_offline_->publish_state(on < tot);
     if (this->nodes_total_ && this->nodes_total_->state != tot) this->nodes_total_->publish_state(tot);
     if (this->nodes_online_ && this->nodes_online_->state != on) this->nodes_online_->publish_state(on);
   }
@@ -325,8 +482,8 @@ void RBgridComponent::publish_frame_() {
     const char *label = pt->name[0] ? pt->name : pt->point;
     if (sl.name->state != label) sl.name->publish_state(label);
     sl.power->publish_state(pt->present ? pt->p_w : NAN);   // a point whose source is absent reads unknown
-    sl.energy_in->publish_state((float) pt->e_in_wh);
-    sl.energy_out->publish_state((float) pt->e_out_wh);
+    sl.energy_in->publish_state((float) (pt->e_in_wh / 1000.0));
+    sl.energy_out->publish_state((float) (pt->e_out_wh / 1000.0));
     pub_(sl.current, pt->present ? pt->i_a : NAN);
     pub_(sl.voltage, (pt->present && pt->v_v > 0) ? pt->v_v : NAN);
     pub_(sl.cost, (float) pt->cost_total);
@@ -502,6 +659,13 @@ void RBgridComponent::fire_event_(const char *msg, bool fail, uint32_t seq) {
 }
 
 void RBgridComponent::dump_config() {
+  ESP_LOGCONFIG(TAG, "Flash layout: %s", RBGRID_ESPHOME_LAYOUT_TAG);
+  {
+    nvs_stats_t st{};
+    if (nvs_get_stats(NVS_DEFAULT_PART_NAME, &st) == ESP_OK)
+      ESP_LOGCONFIG(TAG, "NVS (shared with ESPHome): %u of %u entries used, %u namespaces", (unsigned) st.used_entries,
+                    (unsigned) st.total_entries, (unsigned) st.namespace_count);
+  }
   ESP_LOGCONFIG(TAG, "RBgrid core (hosted), NVS partition: %s, point slots: %u", rbgrid_nvs_partition(),
                 (unsigned) this->slots_.size());
   LOG_SENSOR("  ", "Power", this->power_);

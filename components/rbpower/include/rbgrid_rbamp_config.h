@@ -27,7 +27,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define RBAMP_MAX_MODULES   8   /**< Maximum rbAmp modules in the fleet (all on bus 0). 8 x UI7 = 56 current points fits RBPOWER_MAX_HOME_UNITS (64) and RBPOWER_MODULE_DESC_MAX (8); unit ids carry the module in 4 bits */
+#define RBAMP_MAX_MODULES   8   /**< Maximum rbAmp modules in the fleet (on one or two I2C buses). 8 x UI7 = 56 current points fits RBPOWER_MAX_HOME_UNITS (64) and RBPOWER_MODULE_DESC_MAX (8); unit ids carry the module in 4 bits */
 #define RBAMP_MAX_ENTRIES   8   /**< Inject entries per module: voltage + up to 7 current channels */
 #define RBAMP_ENTRY_VOLTAGE 0xFF /**< entry.source sentinel: feed the module voltage (not a current channel) */
 #define RBAMP_ENTRY_PHASES  0xFE /**< entry.source sentinel: ALL current channels of the module are
@@ -89,6 +89,16 @@ typedef struct {
 #define RBAMP_DEFAULT_SDA_GPIO 25
 #define RBAMP_DEFAULT_SCL_GPIO 26
 #endif
+/** @brief Bus 1 pins of a new hub, stored +1 (0 = bus 1 off until set): CONFIG_RBGRID_BUS1_DEFAULT_*_GPIO, -1 by
+ *  default; a board with bus-1 sockets (RBgrid Mini Hub: 17/18) builds with its pair. */
+#if defined(CONFIG_RBGRID_BUS1_DEFAULT_SDA_GPIO) && defined(CONFIG_RBGRID_BUS1_DEFAULT_SCL_GPIO) && \
+    CONFIG_RBGRID_BUS1_DEFAULT_SDA_GPIO >= 0 && CONFIG_RBGRID_BUS1_DEFAULT_SCL_GPIO >= 0
+#define RBAMP_DEFAULT_BUS1_SDA_P1 (CONFIG_RBGRID_BUS1_DEFAULT_SDA_GPIO + 1)
+#define RBAMP_DEFAULT_BUS1_SCL_P1 (CONFIG_RBGRID_BUS1_DEFAULT_SCL_GPIO + 1)
+#else
+#define RBAMP_DEFAULT_BUS1_SDA_P1 0
+#define RBAMP_DEFAULT_BUS1_SCL_P1 0
+#endif
 
 /**
  * @brief Default fleet config: one single-voltage module at 0x50 — voltage -> unit 0x0007 (voltage bus),
@@ -99,7 +109,7 @@ typedef struct {
     .i2c_port = 0, .sda_gpio = RBAMP_DEFAULT_SDA_GPIO, .scl_gpio = RBAMP_DEFAULT_SCL_GPIO, .internal_pullup = true, \
     .poll_period_ms = 1000, .log_readings = true, .inject_enabled = false,  \
     .current_gain = 1.0f, .voltage_gain = 1.0f, .ct_persist = false,        \
-    .drdy_gpio_p1 = 0, .bus1_sda_p1 = 0, .bus1_scl_p1 = 0,                    \
+    .drdy_gpio_p1 = 0, .bus1_sda_p1 = RBAMP_DEFAULT_BUS1_SDA_P1, .bus1_scl_p1 = RBAMP_DEFAULT_BUS1_SCL_P1,                    \
     .module_count = 1,                                                      \
     .modules = { { .addr = 0x50, .entry_count = 2, .entries = {             \
         { .source = RBAMP_ENTRY_VOLTAGE, .ct_code = 0, .unit_id = 0x0007, .ct_user = 0 }, \

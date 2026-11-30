@@ -29,6 +29,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <nvs.h>        /* flash snapshot of the totalizers (survives a power cycle, unlike RTC) */
+#include "littlefs_raw.h" /* the snapshot file (/ltm_snap) in the config file system; NVS up to 1.3.0 */
 
 //=============================================================================
 // CONSTANTS AND MACROS
@@ -283,8 +284,19 @@ rbpower_err_t rbpower_lifetime_init(void) {
         // Restore chain: the RTC image if valid, otherwise the LAST NVS record (not the maximum).
         // RTC empty/corrupt (power cycle, OTA with a layout change) -> last NVS snapshot.
         bool nvs_restored = false;
+        {   /* 1.3.1+: the snapshot file */
+            size_t flen = 0;
+            if (littlefs_raw_read("/ltm_snap", &g_rtc_backup, sizeof(g_rtc_backup), &flen) == ESP_OK &&
+                flen == sizeof(g_rtc_backup) && validate_rtc_data()) {
+                ESP_LOGW(TAG, "RTC invalid -> lifetime totalizers restored from the snapshot file (persisted ts=%lu)",
+                         (unsigned long)g_rtc_backup.timestamp_sntp);
+                g_system_stats.rtc_valid = true;
+                g_restore_src = 2;   /* flash snapshot */
+                nvs_restored = true;
+            }
+        }
         nvs_handle_t h;
-        if (rbgrid_nvs_open("rbltm", NVS_READONLY, &h) == ESP_OK) {
+        if (!nvs_restored && rbgrid_nvs_open("rbltm", NVS_READONLY, &h) == ESP_OK) {
             size_t len = sizeof(g_rtc_backup);
             if (nvs_get_blob(h, "snap", &g_rtc_backup, &len) == ESP_OK &&
                 len == sizeof(g_rtc_backup) && validate_rtc_data()) {
@@ -994,29 +1006,30 @@ rbpower_err_t rbpower_lifetime_sync_all_to_rtc(void) {
 }
 
 /*
- * Snapshot of the totalizers to NVS (namespace "rbltm", key "snap" = rbpower_rtc_backup_t).
+ * Snapshot of the totalizers to the file /ltm_snap (= rbpower_rtc_backup_t; NVS "rbltm"/"snap" up to 1.3.0).
  * Only a valid, freshly computed image is written (the same CRC as used for RTC validation).
  */
 rbpower_err_t rbpower_lifetime_persist_to_nvs(void) {
     if (!g_system_initialized) {
         return RBPOWER_ERR_NOT_INIT;
     }
-    nvs_handle_t h;
-    esp_err_t e = rbgrid_nvs_open("rbltm", NVS_READWRITE, &h);
+    /* A file in the config file system, not NVS: the ~3.3 KB blob needs twice its size free while NVS rewrites it,
+     * and with ~18 points NVS (24 KB, shared) had no room left (.157, 30.11). */
+    esp_err_t e = littlefs_raw_write("/ltm_snap", &g_rtc_backup, sizeof(g_rtc_backup));
     if (e != ESP_OK) {
-        ESP_LOGW(TAG, "NVS open failed for lifetime snapshot: %s", esp_err_to_name(e));
+        ESP_LOGW(TAG, "lifetime snapshot write failed: %s", esp_err_to_name(e));
         return RBPOWER_ERR_INVALID_STATE;
     }
-    e = nvs_set_blob(h, "snap", &g_rtc_backup, sizeof(g_rtc_backup));
-    if (e == ESP_OK) {
-        e = nvs_commit(h);
+    static bool s_nvs_snap_dropped = false;   /* the NVS copy of firmware up to 1.3.0: superseded by the file */
+    if (!s_nvs_snap_dropped) {
+        nvs_handle_t h;
+        if (rbgrid_nvs_open("rbltm", NVS_READWRITE, &h) == ESP_OK) {
+            if (nvs_erase_key(h, "snap") == ESP_OK) nvs_commit(h);
+            nvs_close(h);
+        }
+        s_nvs_snap_dropped = true;
     }
-    nvs_close(h);
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "NVS lifetime snapshot write failed: %s", esp_err_to_name(e));
-        return RBPOWER_ERR_INVALID_STATE;
-    }
-    ESP_LOGI(TAG, "lifetime totalizers snapshot -> NVS (%u units, ts=%lu)",
+    ESP_LOGI(TAG, "lifetime totalizers snapshot -> file (%u units, ts=%lu)",
              g_rtc_backup.units_count, (unsigned long)g_rtc_backup.timestamp_sntp);
     return RBPOWER_OK;
 }

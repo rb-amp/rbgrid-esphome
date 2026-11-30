@@ -17,6 +17,7 @@
  * default units, which the rbAmp bridge then feeds.
  */
 
+#include "esp_attr.h"   /* EXT_RAM_BSS_ATTR: large zero-init arrays in PSRAM (internal RAM is short on ESP32) */
 #include "rbgrid_config_api.h"
 #include <inttypes.h>
 #include "rbpower.h"
@@ -256,7 +257,7 @@ rbgrid_config_handle_t rbgrid_config_create(const char* home_name, const char* l
         return NULL;
     }
     
-    // Initialize the external flash with OTP validation (first call only)
+    // Select the storage medium (first call only)
     static bool flash_init_attempted = false;
     if (!flash_init_attempted) {
         flash_init_attempted = true;
@@ -264,17 +265,12 @@ rbgrid_config_handle_t rbgrid_config_create(const char* home_name, const char* l
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "External Flash not available (code: %d), using RAM only mode", ret);
             rbpower_flash_status_t status = rbpower_external_flash_get_status();
-            if (!status.otp_validated) {
-                ESP_LOGE(TAG, "SECURITY WARNING: Device authentication failed!");
-            }
             if (status.error_message) {
                 ESP_LOGW(TAG, "Flash error: %s", status.error_message);
             }
         } else {
             rbpower_flash_status_t status = rbpower_external_flash_get_status();
             ESP_LOGI(TAG, "Configuration storage available:");
-            ESP_LOGI(TAG, "  - OTP validated: %s", status.otp_validated ? "YES" : "NO");
-            ESP_LOGI(TAG, "  - Device serial: 0x%08" PRIx32, status.device_serial);
             ESP_LOGI(TAG, "  - Config partition: %s", 
                     status.config_partition_mounted ? "MOUNTED" : "NOT MOUNTED");
             if (status.config_partition_mounted) {
@@ -568,7 +564,7 @@ static int rbgrid_find_unit_in_array(rbgrid_config_context_t* ctx, rbgrid_unit_i
  * Point tombstones + slug helpers
  * ================================================================================================ */
 
-static char    s_point_tombstones[RBPOINT_TOMBSTONE_MAX][RBPOINT_SLUG_MAX + 1];
+EXT_RAM_BSS_ATTR static char s_point_tombstones[RBPOINT_TOMBSTONE_MAX][RBPOINT_SLUG_MAX + 1];
 static uint8_t s_point_tombstone_count = 0;
 
 bool rbgrid_point_tombstoned(const char* slug)
@@ -1213,13 +1209,9 @@ int rbgrid_config_bind_unit(const rbgrid_create_unit_req_t* req, rbpower_unit_id
     float rated;
 
     if (strcmp(req->iface, "i2c") == 0) {
-        /* Bus is FORCED to 0 to match add_rbamp_module's canonical id (the fleet is single-bus and the
-         * fleet match below is module/ch only). A client-supplied bus!=0 would otherwise compute a
-         * non-canonical uid that the duplicate guard misses → a phantom unit. */
-        if (req->bus != 0) {
-            ESP_LOGE(TAG, "bind: only i2c bus 0 supported (got %u)", req->bus);
-            return RBGRID_CONFIG_ERR_INVALID_PARAM;
-        }
+        /* The fleet module index identifies the sensor on either bus (two-bus fleet); the unit id is an opaque
+         * handle, so the bus no longer enters it. req->bus is only cross-checked against the fleet entry below.
+         * (Until 1.3.0 a bus != 0 was refused here, so bus-1 sensors could not get a point.) */
 
         /* Sensor occupancy is decided by scanning live units' PHYSICAL binding
          * (device_uid=module, channel_idx=ch), not by id equality — ids are opaque now. */
@@ -1241,15 +1233,22 @@ int rbgrid_config_bind_unit(const rbgrid_create_unit_req_t* req, rbpower_unit_id
         rbamp_bridge_config_t fleet;
         uint8_t ct_code = 0;
         bool found = false;
-        if (rbgrid_storage_load_rbamp(&fleet) == ESP_OK &&
+        esp_err_t fl = rbgrid_storage_load_rbamp(&fleet);
+        if (fl == ESP_OK &&
             req->module < fleet.module_count && req->module < RBAMP_MAX_MODULES) {
             const rbamp_module_cfg_t* fm = &fleet.modules[req->module];
+            if (fm->bus != req->bus)
+                ESP_LOGW(TAG, "bind: module %u sits on bus %u, request said bus %u — the module index wins",
+                         req->module, fm->bus, req->bus);
             for (uint8_t e = 0; e < fm->entry_count && e < RBAMP_MAX_ENTRIES; ++e) {
                 if (fm->entries[e].source == req->ch) { ct_code = fm->entries[e].ct_code; found = true; break; }
             }
         }
         if (!found) {
             ESP_LOGE(TAG, "bind: i2c sensor (mod %u ch %u) not found in fleet", req->module, req->ch);
+            rbpower_diag_printf("FAIL bind: module %u ch %u not in the saved fleet (load %s, %u modules, %u entries)",
+                                req->module, req->ch, esp_err_to_name(fl), fl == ESP_OK ? (unsigned)fleet.module_count : 0u,
+                                (fl == ESP_OK && req->module < fleet.module_count) ? (unsigned)fleet.modules[req->module].entry_count : 0u);
             return RBGRID_CONFIG_ERR_INVALID_PARAM;
         }
         rbsensor_type_t st = rbamp_ct_code_to_sensor_type(ct_code);
@@ -1304,7 +1303,10 @@ int rbgrid_config_bind_unit(const rbgrid_create_unit_req_t* req, rbpower_unit_id
     rbpower_err_t rc = rbpower_home_create_unit(&u);
     if (rc == RBPOWER_ERR_INVALID_STATE) return RBGRID_CONFIG_ERR_DUPLICATE_SENSOR;  /* already bound */
     if (rc == RBPOWER_ERR_NO_MEMORY)     return RBGRID_CONFIG_ERR_NO_MEMORY;
-    if (rc != RBPOWER_OK)                return RBGRID_CONFIG_ERR_INVALID_PARAM;
+    if (rc != RBPOWER_OK) {
+        rbpower_diag_printf("FAIL bind: the core refused point '%s' on module %u ch %u (rc %d)", u.point, req->module, req->ch, (int)rc);
+        return RBGRID_CONFIG_ERR_INVALID_PARAM;
+    }
 
     ESP_LOGI(TAG, "bind: created unit 0x%04X point='%s' '%s' (%.0fA, role=%d stat=%d)",
              (unsigned)uid, u.point, u.name, rated, (int)u.role, (int)u.stat_class);
@@ -1410,6 +1412,28 @@ int rbgrid_config_rename_point(rbpower_unit_id_t unit_id, const char* new_point,
     ESP_LOGW(TAG, "EVENT POINT_RENAMED unit 0x%04X: '%s' -> '%s'",
              (unsigned)unit_id, old_point, new_point);
     return RBGRID_CONFIG_OK;
+}
+
+/* Every point carries a slug. The legacy default points (main supply, voltage bus, ADC-typed loads) are built
+ * without one; derive it from the name here, once the builder holds every unit, so a fresh hub's main point has
+ * a slug like any other and the persisted ones (restored by load_units) are kept. */
+int rbgrid_config_backfill_points(rbgrid_config_handle_t config)
+{
+    rbgrid_config_context_t* ctx = (rbgrid_config_context_t*)config;
+    if (!ctx || !ctx->units_array) return 0;
+    int n = 0;
+    for (uint16_t i = 0; i < ctx->units_count; i++) {
+        rbpower_unit_definition_t* u = &ctx->units_array[i];
+        if (u->point[0]) continue;
+        char base[RBPOINT_SLUG_MAX + 1];
+        rbpoint_slug_from_name(u->name, base);
+        rbpoint_slug_uniquify(base, u->point, point_taken_builder, ctx);
+        if (u->caps == 0 && u->sources_count > 0)
+            u->caps = rbpoint_caps_for_source(u->sources[0].source_type, u->type, u->bidirectional_metering);
+        ESP_LOGI(TAG, "point slug backfilled: unit 0x%04X '%s' -> '%s'", (unsigned)u->unit_id, u->name, u->point);
+        n++;
+    }
+    return n;
 }
 
 int rbgrid_config_add_persisted_unit(rbgrid_config_handle_t config,
@@ -3366,15 +3390,6 @@ bool rbgrid_flash_is_available(void) {
     return rbpower_external_flash_is_available();
 }
 
-/* True when OTP validation passed. */
-bool rbgrid_otp_is_validated(void) {
-    return rbpower_external_flash_otp_validated();
-}
-
-/* Device serial number (from OTP). */
-uint32_t rbgrid_get_device_serial(void) {
-    return rbpower_external_flash_get_serial();
-}
 
 /* Extended flash status. */
 rbgrid_flash_status_t rbgrid_get_flash_status(void) {
@@ -3382,8 +3397,6 @@ rbgrid_flash_status_t rbgrid_get_flash_status(void) {
     
     rbgrid_flash_status_t status = {
         .external_flash_available = power_status.external_flash_available,
-        .otp_validated = power_status.otp_validated,
-        .device_serial = power_status.device_serial,
         .config_partition_mounted = power_status.config_partition_mounted,
         .config_partition_size = power_status.config_partition_size,
         .config_used_space = power_status.config_used_space,
@@ -3691,6 +3704,26 @@ char* rbgrid_history_get_data(
         uint32_t rec_ts = ((const rbstats_v4_hdr_t*)record_ptr)->ts;
         if (rec_ts == 0 || rec_ts == 0xFFFFFFFFu) {
             continue;
+        }
+        /* A record with no duration, or energy no meter can produce (consumed/supplied below zero, or above
+         * 10^8 Wh in one period), is a damaged slot: never serve it. The write path always stamps a duration, so
+         * this is a slot torn by a reset mid-write (seen once on an ESPHome image that asserted at boot). */
+        {
+            const rbstats_v4_hdr_t *hh = (const rbstats_v4_hdr_t*)record_ptr;
+            bool damaged = (hh->dur == 0 || hh->dur == 0xFFFFFFFFu);
+            if (!damaged && type == RBPOWER_DATA_TYPE_ENERGY) {
+                const rbstats_energy_v4_t *ev = (const rbstats_energy_v4_t*)record_ptr;
+                damaged = ev->ec_mwh < 0 || ev->es_mwh < 0 || ev->ec_mwh > 100000000000LL || ev->es_mwh > 100000000000LL;
+            }
+            if (damaged) {
+                static uint32_t s_damaged_logged_ts = 0;
+                if (s_damaged_logged_ts != rec_ts) {
+                    s_damaged_logged_ts = rec_ts;
+                    rbpower_diag_printf("FAIL history: unit 0x%04X period %d record ts=%lu damaged (dur=%lu), not served",
+                                        (unsigned)unit_id, (int)period, (unsigned long)rec_ts, (unsigned long)hh->dur);
+                }
+                continue;
+            }
         }
 
         switch (type) {

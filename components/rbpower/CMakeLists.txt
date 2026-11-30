@@ -15,6 +15,7 @@ set(RBPOWER_SRCS
     "src/rbgrid.c"
     "src/rbgrid_config_api.c"
     "src/rbgrid_core.c"                      # core context, lifecycle hooks, factory reset
+    "src/rbled.c"                            # status LEDs (green / red): state registry, patterns, /api/v1/led
     "src/rbgrid_tz.c"                        # own local time (POSIX TZ rule), independent of the process TZ
     "src/rbgrid_core_cmd.c"                  # transport-neutral command dispatcher + API tokens
     "src/rbgrid_core_reads.c"                # economics / summary / schema / base_w builders
@@ -26,7 +27,6 @@ set(RBPOWER_SRCS
     "src/rbpower_lifetime_accumulators.c"   # lifetime energy accumulators
     "src/rbstats_v4_convert.c"              # pure v3->v4 record converters (phase-0 T2.1; unit-tested)
     "src/rbpoint.c"                         # T7 point-slug utils + caps mapping (pure; unit-tested)
-    "src/otp_manager.c"                      # flash-chip OTP validation (CONFIG partition too)
     "src/external_flash_manager.c"           # SPI NOR chip driver (CONFIG partition too)
     "src/rbstorage_media.c"                  # internal-first media routing (stats partition shims)
     "src/littlefs_raw.c"                     # raw littlefs IO for config/token/registry
@@ -35,6 +35,7 @@ set(RBPOWER_SRCS
     "src/rbdynprice.c"                       # dynamic (spot) prices: providers, stores, fetch, per-period price
     "src/rbpeak.c"                           # import peaks per billing cycle (capacity tariffs; metering only)
     "src/rbactivation.c"                     # cheap windows (price rules) + price_signal notification
+    "src/rbllm.c"                            # LLM protocol v1: tool registry, manifest, call envelope, tokens
     # --- flash statistics data layer (history/summary/DAY+ aggregation persistence) ---
     "src/rbstorage.c"
     "src/rbstorage_transfer_types.c"
@@ -50,7 +51,7 @@ set(RBPOWER_SRCS
     "src/rbstats_migrate.c"                  # deferred breaking-format migration engine (phase-0 T1)
     "src/rbstats_v4_read.c"                  # v4-facing record reader shim (phase-0 T2.4a)
     "src/rbstats_migrate_v3v4.c"             # v3->v4 region migrator (phase-0 T2.4c)
-    "src/otp_external_flash_test.c"
+    "src/ext_flash_spi.c"
     "src/rbgrid_period_stats_api.c"          # history / DAY+ on-demand aggregation API
 )
 

@@ -47,6 +47,11 @@ esp_err_t rbstats_flash_read_v4(rbpower_unit_id_t unit_id,
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+    /* On-flash format IS v4 — raw read at the live stride, no conversion. */
+    return rbpower_flash_read_records(unit_id, period, data_type, start_index, count,
+                                      out_v4, records_read_out);
+#else
     /* On-flash format v3: chunked raw read + per-record lift. */
     union {
         rbpower_electrical_transfer_t elec[V4READ_CHUNK];
@@ -92,4 +97,5 @@ esp_err_t rbstats_flash_read_v4(rbpower_unit_id_t unit_id,
         *records_read_out = done;
     }
     return ESP_OK;
+#endif
 }

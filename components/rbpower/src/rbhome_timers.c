@@ -366,6 +366,22 @@ static uint64_t calculate_time_to_next_1year_boundary(void)
  */
 static uint64_t calculate_time_to_next_boundary(rbpower_stat_period_type_t period_type)
 {
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* DEBUG accelerated stats (RBGRID_STATS_TIME_SCALE): fire at a FIXED periodic interval =
+     * nominal/scale, bypassing wall-clock (:00/:15) alignment. The boundary CLOCK in
+     * rbhome_statistics.c is scaled by the same factor and anchored at boot=epoch 0, so virtual
+     * XX:00 lands exactly on a timer fire (no missed/aliased boundaries, and NTP-immune since the
+     * virtual clock is uptime-based, not the NTP-corrected wall clock).
+     * HIGH-SCALE FLOOR (e.g. scale 2920): the scaled 3SEC interval drops to ~1ms = a 1 kHz
+     * callback+event storm that saturates the stats task. Clamp every scaled interval to >=50ms:
+     * at the floor the native 3sec chain under-fills (native quarters never reach ready) — fine,
+     * high-scale runs are driven by the statfeed QUARTER injector, which bypasses the native chain. */
+    {
+        uint64_t iv = RBPOWER_GET_PERIOD_DURATION_US(period_type) / RBGRID_STATS_TIME_SCALE;
+        const uint64_t floor_us = 50000;
+        return (iv < floor_us) ? floor_us : iv;
+    }
+#else
     switch (period_type) {
         case RBPOWER_STAT_PERIOD_3SEC:
             return calculate_time_to_next_3sec_boundary();
@@ -385,6 +401,7 @@ static uint64_t calculate_time_to_next_boundary(rbpower_stat_period_type_t perio
             ESP_LOGE(TAG, "Unknown period type: %d", period_type);
             return RBPOWER_GET_PERIOD_DURATION_US(period_type);
     }
+#endif
 }
 
 //=============================================================================
@@ -463,6 +480,12 @@ static void statistics_timer_callback(void* arg)
         // so the debug accelerated interval isn't rejected as "unexpected" and reset to full duration.
         uint64_t min_interval = (RBPOWER_GET_PERIOD_DURATION_US(period_type) / RBGRID_STATS_TIME_SCALE) / 2;
         uint64_t max_interval = (RBPOWER_GET_PERIOD_DURATION_US(period_type) / RBGRID_STATS_TIME_SCALE) * 2;
+#if RBGRID_STATS_TIME_SCALE > 1
+        // Keep the sanity window consistent with the high-scale 50ms floor in
+        // calculate_time_to_next_boundary — otherwise the floored interval is "unexpected",
+        // gets reset to the sub-ms raw value and the clamp is defeated (with a warn per fire).
+        if (max_interval < 100000) max_interval = 100000;
+#endif
 
         if (time_to_next_boundary < min_interval || time_to_next_boundary > max_interval) {
             ESP_LOGW(TAG, "Unexpected interval for period %d: %llu us, using standard",

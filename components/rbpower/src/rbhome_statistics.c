@@ -17,6 +17,7 @@
 #include "rbgrid_tz.h"   /* RBgrid local time: own zone, not the process TZ */
 #include "rbgrid_core.h"   /* rbgrid_nvs_open: RBgrid data in its NVS partition */
 #include "nvs.h"            /* open-HOUR accumulator persist/restore across reboots */
+#include "littlefs_raw.h"   /* open-HOUR images live in the config file system (NVS is too small for one per point) */
 #include "rbpower.h"
 #include "rbpower_enums.h"
 #include "rbpower_constants.h"
@@ -277,6 +278,22 @@ rbpower_err_t rbpower_statistics_init(const rbpower_statistics_global_config_t* 
 
     ESP_LOGI("RBHOME_STATS", "=== Initializing rbpower statistics system ===");
 
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* 🐛 Accelerated stats test build: periods fire RBGRID_STATS_TIME_SCALE× more often, so the
+     * per-finalize INFO logs (15-min/hour/day chatter) would flood the UART and burn CPU on a fast
+     * loop. Raise the stats tags to WARN — errors still surface, but the routine finalize lines go
+     * quiet. Verify period progression via the pstat / statcursor diagnostic verbs (state queries), not
+     * logs. Per-record ESP_LOGD loops are already compiled out at the INFO build level (zero cost) —
+     * just don't build this at DEBUG log level. */
+    ESP_LOGW("RBHOME_STATS", "⏩ ACCELERATED STATS TEST MODE: time scale ×%d (NOT for production!) — "
+             "stats logs quieted to WARN; check progress via pstat/statcursor", RBGRID_STATS_TIME_SCALE);
+    esp_log_level_set("RBHOME-AGG",        ESP_LOG_WARN);
+    esp_log_level_set("RBHOME-AGG-DAY",    ESP_LOG_WARN);
+    esp_log_level_set("RBHOME-AGG-WEEK",   ESP_LOG_WARN);
+    esp_log_level_set("RBHOME-AGG-MONTH",  ESP_LOG_WARN);
+    esp_log_level_set("RBHOME-AGG-YEAR",   ESP_LOG_WARN);
+    esp_log_level_set("RBHOME_STATS_TASK", ESP_LOG_WARN);
+#endif
 
     // Set global storage flag from configuration
     g_storage_enabled = config->storage_enabled;
@@ -904,7 +921,13 @@ static void finalize_15min_period(rbpower_unit_id_t unit_id)
  * filtering) must use this same timebase or calendar attribution falls apart. */
 time_t rbpower_stats_clock_now(void)
 {
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* Virtual clock = uptime × scale, anchored at boot = epoch 0. Deliberately uptime-based (NOT the
+     * NTP-corrected wall clock) → immune to NTP adjustments; boundaries deterministic. */
+    return (time_t)((uint64_t)esp_timer_get_time() * RBGRID_STATS_TIME_SCALE / 1000000ULL);
+#else
     return time(NULL);
+#endif
 }
 
 /* "Trusted" wall clock for calendar/lifetime decisions. rbtime_is_time_valid() is also true in the
@@ -934,14 +957,22 @@ static time_t build_epoch_floor(void)
 
 bool rbpower_stats_clock_trusted(time_t now)
 {
+#if RBGRID_STATS_TIME_SCALE > 1
+    return now > 1600000000;                 /* accel: virtual clock, no SNTP */
+#else
     return rbtime_is_time_valid() && now >= build_epoch_floor();
+#endif
 }
 
 uint32_t rbpower_stats_quarter_boundary_now(void)
 {
+#if RBGRID_STATS_TIME_SCALE > 1
+    return 0;                                /* virtual clock: attribution by the collect time */
+#else
     time_t now = rbpower_stats_clock_now();
     if (!rbpower_stats_clock_trusted(now)) return 0;
     return (uint32_t)(((uint64_t)now + 450u) / 900u * 900u);   /* the callback fires at the boundary ± jitter */
+#endif
 }
 
 /* ---- Calendar-bucket dispatcher state (per unit) ----
@@ -950,7 +981,7 @@ uint32_t rbpower_stats_quarter_boundary_now(void)
  * a hub booted at 23:50 whose first rollup lands at 00:00 would baseline INTO the new day and never
  * close yesterday / reset the daily counters). A baseline taken under an invalid clock (1970/uptime
  * epoch, no SNTP yet) is re-taken when the clock becomes valid, without firing boundaries. */
-static uint64_t s_last_bucket[RBPOWER_MAX_HOME_UNITS][RBSTATS_BK_COUNT];
+EXT_RAM_BSS_ATTR static uint64_t s_last_bucket[RBPOWER_MAX_HOME_UNITS][RBSTATS_BK_COUNT];
 static bool     s_bucket_init[RBPOWER_MAX_HOME_UNITS];
 static bool     s_bucket_clock_valid[RBPOWER_MAX_HOME_UNITS];
 /* Buckets closed while the hub was down: the lifetime snapshot of the previous run is the "last alive"
@@ -1024,10 +1055,14 @@ static void close_open_hour(rbpower_unit_id_t unit_id, uint64_t closed_hour)
         rbpower_diag_printf("hour 0x%04X closed with %lu quarter(s) — PARTIAL", (unsigned)g_home_network.units[unit_id].definition.unit_id,
                             (unsigned long)ah->metadata.input_periods_received);
     }
+#if !(RBGRID_STATS_TIME_SCALE > 1)
     if (closed_hour != 0 && closed_hour != UINT64_MAX) {
         s_store_ts_override = (uint32_t)((closed_hour + 1) * 3600ULL);
         s_store_ts_override_period = RBPOWER_STAT_PERIOD_1HOUR;
     }
+#else
+    (void)closed_hour;
+#endif
     finalize_1hour_period(unit_id);          // HOUR must store first (DAY recomputes from flash HOUR records)
     s_store_ts_override = 0;
 }
@@ -1525,7 +1560,8 @@ static void finalize_1hour_period(rbpower_unit_id_t unit_id)
 
 /* ---- Open-HOUR accumulator persistence (otherwise a mid-hour reboot splits the hour into a
  * PARTIAL flushed record + a second "complete" record missing the pre-reboot quarters) ----
- * The 1HOUR accumulator lives in RAM. It is now saved to NVS (ns "rbhour", key u<idx>) after every
+ * The 1HOUR accumulator lives in RAM. It is saved to the config file system (/hr/u<idx>; NVS ns "rbhour" up to
+ * 1.3.0, read once and erased) after every
  * quarter rollup and on a planned restart, and restored at the first quarter after boot when the
  * wall clock is still inside the SAME hour — one complete record, no duplicate. A blob from another
  * hour (down across the boundary) is dropped: the energy is still exact via the module counters
@@ -1552,37 +1588,63 @@ static uint32_t hour_start_now(void)
     return (uint32_t)(t - (t % 3600ULL));
 }
 
+/* The open (not yet closed) hour of a point, from its 1HOUR accumulator: the closed 15-min periods folded so far.
+ * Caller holds the home lock. */
+bool rbpower_stats_open_hour(rbpower_unit_id_t unit_id, uint32_t *hour_ts, uint32_t *covered_s, double *e_in_wh, double *e_out_wh)
+{
+    for (int i = 0; i < g_home_network.units_count && i < RBPOWER_MAX_HOME_UNITS; i++) {
+        if (g_home_network.units[i].definition.unit_id != unit_id) continue;
+        const rbpower_period_accumulator_t *acc = &g_period_accumulators[i][RBPOWER_STAT_PERIOD_1HOUR];
+        if (!acc->is_active || acc->metadata.input_periods_received == 0) return false;
+        uint32_t h = (rbtime_is_time_valid() && s_hour_of_acc[i]) ? s_hour_of_acc[i] : hour_start_now();
+        if (!h) return false;
+        if (hour_ts) *hour_ts = h;
+        if (covered_s) *covered_s = acc->metadata.covered_ms / 1000u;
+        if (e_in_wh) *e_in_wh = acc->energy.consumed_wh_accumulator;
+        if (e_out_wh) *e_out_wh = acc->energy.supplied_wh_accumulator;
+        return true;
+    }
+    return false;
+}
+
 static void hour_persist(uint8_t unit_idx)
 {
     rbpower_period_accumulator_t* acc = &g_period_accumulators[unit_idx][RBPOWER_STAT_PERIOD_1HOUR];
     /* the hour the accumulator belongs to: a boundary quarter collected at hh:00:02 is still the past hour's */
     uint32_t h = (rbtime_is_time_valid() && s_hour_of_acc[unit_idx]) ? s_hour_of_acc[unit_idx] : hour_start_now();
     if (h == 0 || !acc->is_active || acc->metadata.input_periods_received == 0) return;
-    nvs_handle_t nh;
-    if (rbgrid_nvs_open("rbhour", NVS_READWRITE, &nh) != ESP_OK) return;
     static rbhome_hour_blob_t b;   /* ~accumulator-sized: off the stats task stack (callers hold the home lock) */
     memset(&b, 0, sizeof(b));
     b.magic = RBHOME_HOUR_MAGIC; b.hour_ts = h;
     b.unit_id = (uint16_t)g_home_network.units[unit_idx].definition.unit_id;
     b.acc = *acc;
-    char key[8]; snprintf(key, sizeof(key), "u%u", (unsigned)unit_idx);
-    esp_err_t e = nvs_set_blob(nh, key, &b, sizeof(b));
-    if (e == ESP_OK) e = nvs_commit(nh);
+    /* One image per point no longer fits the hub's NVS (24 KB, shared with Wi-Fi, settings and, on ESPHome, ESPHome
+     * itself): with ~18 points NVS ran full and both these images and the lifetime snapshot failed (.157, 30.11). */
+    static bool s_hr_dir;   /* own directory: keeps the root directory (config files) small */
+    if (!s_hr_dir) s_hr_dir = (littlefs_raw_mkdir("/hr") == ESP_OK);
+    char path[16]; snprintf(path, sizeof(path), "/hr/u%u", (unsigned)unit_idx);
+    esp_err_t e = littlefs_raw_write_plain(path, &b, sizeof(b));
     if (e != ESP_OK) {
         ESP_LOGE("RBHOME-AGG", "open-hour image u%u NOT saved (%s) — a restart now loses this hour's quarters", unit_idx, esp_err_to_name(e));
         rbpower_diag_printf("FAIL hour persist u%u: %s", unit_idx, esp_err_to_name(e));
     } else {
-        nvs_stats_t st; size_t nfree = 0, nused = 0;
-        if (nvs_get_stats(rbgrid_nvs_partition(), &st) == ESP_OK) { nfree = st.free_entries; nused = st.used_entries; }
-        rbpower_diag_printf("%shour persist u%u ts=%lu quarters=%lu E=%.3fWh nvs=%u/%u", nfree < 40 ? "FAIL " : "",
-                            unit_idx, (unsigned long)h, (unsigned long)acc->metadata.input_periods_received,
-                            acc->energy.consumed_wh_accumulator, (unsigned)nused, (unsigned)(nused + nfree));
+        rbpower_diag_printf("hour persist u%u ts=%lu quarters=%lu E=%.3fWh", unit_idx, (unsigned long)h,
+                            (unsigned long)acc->metadata.input_periods_received, acc->energy.consumed_wh_accumulator);
     }
-    nvs_close(nh);
+    /* an NVS image left by firmware up to 1.3.0: the file is the image now, free the NVS space */
+    nvs_handle_t nh;
+    if (rbgrid_nvs_open("rbhour", NVS_READWRITE, &nh) == ESP_OK) {
+        char key[8]; snprintf(key, sizeof(key), "u%u", (unsigned)unit_idx);
+        if (nvs_erase_key(nh, key) == ESP_OK) nvs_commit(nh);
+        nvs_close(nh);
+    }
 }
 
 static void hour_persist_erase(uint8_t unit_idx)
 {
+    char path[16]; snprintf(path, sizeof(path), "/hr/u%u", (unsigned)unit_idx);
+    size_t sz = 0;
+    if (littlefs_raw_size(path, &sz) == ESP_OK) littlefs_raw_remove(path);
     nvs_handle_t nh;
     if (rbgrid_nvs_open("rbhour", NVS_READWRITE, &nh) != ESP_OK) return;
     char key[8]; snprintf(key, sizeof(key), "u%u", (unsigned)unit_idx);
@@ -1597,14 +1659,19 @@ static void hour_restore_once(uint8_t unit_idx)
     uint32_t h = hour_start_now();
     if (h == 0) return;                                   /* no wall clock yet — try again next quarter */
     s_hour_restore_tried[unit_idx] = true;
-    nvs_handle_t nh;
-    if (rbgrid_nvs_open("rbhour", NVS_READONLY, &nh) != ESP_OK) return;
-    char key[8]; snprintf(key, sizeof(key), "u%u", (unsigned)unit_idx);
     static rbhome_hour_blob_t b;   /* off the stack (rollup holds the home lock) */
-    size_t len = sizeof(b);
-    esp_err_t e = nvs_get_blob(nh, key, &b, &len);
-    nvs_close(nh);
-    if (e != ESP_OK) return;
+    size_t len = 0;
+    char path[16]; snprintf(path, sizeof(path), "/hr/u%u", (unsigned)unit_idx);
+    esp_err_t e = littlefs_raw_read(path, &b, sizeof(b), &len);
+    if (e != ESP_OK) {   /* firmware up to 1.3.0 kept the image in NVS */
+        nvs_handle_t nh;
+        if (rbgrid_nvs_open("rbhour", NVS_READONLY, &nh) != ESP_OK) return;
+        char key[8]; snprintf(key, sizeof(key), "u%u", (unsigned)unit_idx);
+        len = sizeof(b);
+        e = nvs_get_blob(nh, key, &b, &len);
+        nvs_close(nh);
+        if (e != ESP_OK) return;
+    }
     hour_persist_erase(unit_idx);                         /* consumed either way; a fresh save follows */
     uint16_t real = (uint16_t)g_home_network.units[unit_idx].definition.unit_id;
     if (len != sizeof(b) || b.magic != RBHOME_HOUR_MAGIC || b.unit_id != real) return;
@@ -1737,6 +1804,7 @@ static void rbpower_stats_service_tick(void)
         ah->is_enabled = (RBPOWER_STAT_PERIOD_1HOUR <= g_home_network.units[u].definition.stat_class);
         if (!ah->is_enabled) continue;
         if (!s_hour_restore_tried[u]) hour_restore_once(u);
+#if !(RBGRID_STATS_TIME_SCALE > 1)
         if (s_bucket_init[u] && s_bucket_clock_valid[u] && ah->is_active && ah->metadata.input_periods_received > 0) {
             uint64_t hb = (uint64_t)now / 3600ULL;
             /* the open accumulator's own hour (restored image / boundary-stamped quarter), else the bucket baseline */
@@ -1748,6 +1816,7 @@ static void rbpower_stats_service_tick(void)
                 else close_open_hour(u, acc_hb);   /* baseline taken after the boundary (boot at hh:59:59) */
             }
         }
+#endif
     }
     rbpower_home_unlock();
 }
@@ -2028,6 +2097,9 @@ static void finalize_flash_recompute_period(rbpower_unit_id_t unit_id,
             stats->v4_dur_s = (uint32_t)children_dur_sum;
         }
         int64_t up_s = (int64_t)(esp_timer_get_time() / 1000000ULL);
+#if RBGRID_STATS_TIME_SCALE > 1
+        up_s *= RBGRID_STATS_TIME_SCALE;   /* elapsed-since-boot in the same (virtual) timebase */
+#endif
         int64_t boot_epoch = (int64_t)rbpower_stats_clock_now() - up_s;
         if (b_start > 0 && boot_epoch > b_start) {
             stats->v4_q |= RBSTATS_Q_RECOMPUTED;
@@ -2606,6 +2678,13 @@ static esp_err_t store_period_to_flash_sync(rbpower_unit_id_t unit_id, rbpower_s
      * opaque value (0/0xFFFFFFFF = invalid slot), so the semantic change is safe for the recompute
      * path. No SNTP yet (clock still near epoch 0) → fall back to uptime seconds as before.
      * Accelerated stats builds keep uptime (the virtual clock is uptime-anchored by design). */
+#if RBGRID_STATS_TIME_SCALE > 1
+    /* VIRTUAL seconds (uptime × scale) — the same timebase the bucket dispatcher runs on. Raw
+     * uptime seconds here put record ts and bucket filtering on different clocks, breaking the
+     * child-bucket attribution (and made accel DAY records ~29s apart instead of 86400). */
+    electrical_data.timestamp =
+        (uint32_t)(period_stats->period_end_us * (uint64_t)RBGRID_STATS_TIME_SCALE / 1000000ULL);
+#else
     {
         time_t wall_now = time(NULL);
         if (wall_now > 1600000000) {  /* SNTP valid (past 2020-09-13) */
@@ -2615,6 +2694,7 @@ static esp_err_t store_period_to_flash_sync(rbpower_unit_id_t unit_id, rbpower_s
             electrical_data.timestamp = period_stats->period_end_us / 1000000;
         }
     }
+#endif
     if (s_store_ts_override && s_store_ts_override_period == period_type) electrical_data.timestamp = s_store_ts_override;   /* past-hour image / bucket end (period-scoped) */
     electrical_data.voltage_rms_v10 = enc_u16(period_stats->voltage_rms, 10.0f);
     electrical_data.current_rms_ma = enc_u16(period_stats->current_rms, 1000.0f);

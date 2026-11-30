@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: true   # several hubs in one home get distinct names
   project:
     name: rbgrid.hub_esp32
-    version: 1.2.0
+    version: 1.3.1
   # one HA device per point slot (rbgrid: slot_devices: true)
   devices:
     - id: rbgrid_point_1
@@ -54,7 +54,7 @@ logger:
   hardware_uart: UART0
 
 dashboard_import:
-  package_import_url: github://rb-amp/rbgrid-esphome/esphome/rbgrid-hub-esp32.yaml@v1.2.0
+  package_import_url: github://rb-amp/rbgrid-esphome/esphome/rbgrid-hub-esp32.yaml@v1.3.1
   import_full_config: false
 
 improv_serial:
@@ -79,8 +79,18 @@ api:
             data: !lambda 'id(rb).fill_reply(root);'
 
 
+http_request:
+  buffer_size_tx: 2048     # the request line after GitHub's redirect carries a ~900-char URL (512 B default is too small)
+
 ota:
   - platform: esphome
+  - platform: http_request # installs the release image when you press Install on the Firmware entity
+
+update:
+  - platform: http_request
+    name: Firmware         # in HA: installed / available version and an Install button
+    source: https://github.com/rb-amp/rbgrid-esphome/releases/latest/download/manifest.json
+    update_interval: 6h    # only checks; nothing installs without the button
 
 # hub health for HA and long runs: uptime, Wi-Fi signal, free heap, reset reason
 debug:
@@ -95,8 +105,12 @@ sensor:
   - platform: debug
     free:
       name: "Free heap"
+      device_class: data_size
+      entity_category: diagnostic
     block:
       name: "Largest free block"
+      device_class: data_size
+      entity_category: diagnostic
 
 text_sensor:
   - platform: debug
@@ -110,6 +124,7 @@ wifi:
     password: "RBGRID123"   # the setup access point; change it in your adopted config
   power_save_mode: none     # ESP-NOW beacons and nodes need the radio awake
   reboot_timeout: 0s        # never restart the meter because Wi-Fi is down
+  post_connect_roaming: false   # roam scans take the radio off the ESP-NOW channel
 
 # The system clock comes from ESPHome; RBgrid's tariff zones and days use RBgrid's own time zone (set through
 # rbgrid_cmd, section "time"), not this one.
@@ -121,7 +136,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/rb-amp/rbgrid-esphome
-      ref: v1.2.0
+      ref: v1.3.1
       path: esphome/components
     components: [rbgrid]
 
@@ -181,3 +196,7 @@ rbgrid:
     name: "Nodes"
   nodes_online:
     name: "Nodes online"
+  module_missing:
+    name: "Module Missing"
+  node_offline:
+    name: "Node Offline"

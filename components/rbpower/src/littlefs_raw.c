@@ -313,6 +313,20 @@ static bool lfs_suffix_path(char *out, size_t out_sz, const char *path, const ch
  * backward compatible (a missing .crc/.bak just means "legacy" and is accepted). On ANY tmp-write
  * failure the original `<path>` is left untouched.
  */
+/* One file, written and synced; littlefs commits a file's new content atomically on sync/close, so a power loss
+ * leaves the old or the new content. No .tmp/.bak/.crc companions: for frequent per-point records, where the
+ * companions made the directory four times bigger and its compaction slow (task watchdog at boot, 30.11). */
+esp_err_t littlefs_raw_write_plain(const char *path, const void *data, size_t size)
+{
+    if (!g_mounted || !path || !data) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    esp_err_t e = lfs_write_synced_locked(path, data, size);
+    xSemaphoreGive(g_mutex);
+    return e;
+}
+
 esp_err_t littlefs_raw_write(const char *path, const void *data, size_t size)
 {
     if (!g_mounted || !path || !data) {

@@ -75,6 +75,21 @@ extern "C"
     esp_err_t littlefs_raw_write(const char *path, const void *data, size_t size);
 
     /**
+     * @brief Write a whole file in one synced write, without the atomic-write companions.
+     *
+     * littlefs commits the new content atomically on sync/close (a power loss leaves the old or the new content).
+     * For frequent per-point records; read them back with littlefs_raw_read().
+     *
+     * @param[in] path File path.
+     * @param[in] data Data to write.
+     * @param[in] size Data size, bytes.
+     * @retval ESP_OK              Written and synced.
+     * @retval ESP_ERR_INVALID_ARG Not mounted or NULL argument.
+     * @retval ESP_FAIL            Open, write or sync failed.
+     */
+    esp_err_t littlefs_raw_write_plain(const char *path, const void *data, size_t size);
+
+    /**
      * @brief Read a whole file, falling back to the `.bak` copy if the primary is missing, empty or corrupt.
      *
      * @param[in]  path        File path.

@@ -257,9 +257,11 @@ esp_err_t rbpower_storage_first_boot_init(void)
         );
         
         if (partition == NULL) {
-            ESP_LOGE(TAG, "Partition %s not found in partition table", part_config->partition_label);
-            part_state->errors_count++;
-            error_count++;
+            /* Not in this build's table (the ESPHome build has no `storage`: no web app): nothing uses it, so it
+             * is no error. Counting it failed the whole first boot (rbpower_init -> NOT_INIT): no point could be
+             * created until a restart. */
+            ESP_LOGW(TAG, "Partition %s is not in the partition table: skipped", part_config->partition_label);
+            part_state->is_enabled = false;
             continue;
         }
         

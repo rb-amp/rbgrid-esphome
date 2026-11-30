@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 /**
- * @file otp_external_flash_test.c
+ * @file ext_flash_spi.c
  * @brief Low-level external SPI NOR bring-up (standard SPI mode, custom pins).
  *
  * init_external_flash(), deinit_external_flash() and get_external_flash_handle() are the low-level
@@ -31,7 +31,6 @@
 #include "hal/gpio_hal.h"
 #include "esp_rom_gpio.h"
 #include "sdkconfig.h"
-#include "otp_manager.h"
 
 static const char *TAG = "ext_flash";
 
@@ -76,7 +75,7 @@ esp_err_t init_external_flash(void)
         .host_id = SPI2_HOST,
         .cs_io_num = VSPI_PIN_NUM_CS,
         .io_mode = SPI_FLASH_SLOWRD,  // Standard SPI mode
-        .freq_mhz = 40,  // 40MHz, adjust as needed
+        .freq_mhz = 20,  // 20 MHz: the chip may sit on a breakout board at the end of short wires
         .cs_id = 0,
         .input_delay_ns = 0,
     };

@@ -44,6 +44,15 @@ enum {
     RBN_MSG_LATCH_NOW     = 0x32,  ///< hub->node: close the current period now (rbn_latch_now_t)
     RBN_MSG_SET_OUTPUT    = 0x40,  ///< hub->node: command a dimmer/relay output (encrypted unicast)
     RBN_MSG_OUTPUT_STATE  = 0x41,  ///< node->hub: output ACK + applied state (held-until-ACK)
+    RBN_MSG_OTA_OFFER     = 0x50,  ///< hub->node: a firmware image is ready (rbn_ota_offer_t, encrypted unicast)
+    RBN_MSG_OTA_ACCEPT    = 0x51,  ///< node->hub: accept/refuse the offer (rbn_ota_accept_t)
+    RBN_MSG_OTA_BLOCK     = 0x52,  ///< hub->node: one block of the image (rbn_ota_block_t)
+    RBN_MSG_OTA_BLOCK_ACK = 0x53,  ///< node->hub: next expected offset (rbn_ota_ack_t)
+    RBN_MSG_OTA_DONE      = 0x54,  ///< hub->node: all blocks sent; verify and switch (rbn_ota_done_t)
+    RBN_MSG_OTA_RESULT    = 0x55,  ///< node->hub: verify result / new image confirmed after the restart (rbn_ota_result_t)
+    RBN_MSG_MODULE_CMD    = 0x60,  ///< hub->node: scan the node's I2C bus / change a module's address (rbn_module_cmd_t)
+    RBN_MSG_MODULE_RESULT = 0x61,  ///< node->hub: result of a MODULE_CMD (rbn_module_result_t)
+    RBN_MSG_CHAN_LIST     = 0x62,  ///< node->hub: the node's current inputs (rbn_chan_list_t); new ones become points
 };
 
 /** @brief Common 12-byte header (every frame begins with this). */
@@ -201,6 +210,15 @@ typedef struct __attribute__((packed)) {
     float     skew_ppm;         ///< node clock skew against the hub (ppm)
 } rbn_node_stats_t;
 
+/** @brief NODE_STATS with the node's identity appended (Node 2 and later), for the firmware update: the hub shows
+ * which image a node needs. Older nodes send the frame without the tail; older hubs read only the base. */
+typedef struct __attribute__((packed)) {
+    rbn_node_stats_t s;         ///< the base frame
+    uint16_t  fw_ver;           ///< node firmware version (0xMMmm)
+    uint8_t   chip;             ///< esp_chip_model_t of the node: 1 = ESP32, 9 = ESP32-S3
+    char      version[16];      ///< image descriptor version string (NUL-padded)
+} rbn_node_stats2_t;
+
 /** @brief 0x03 PERIOD record (one per channel — a finished, on-node-integrated period for billing). */
 typedef struct __attribute__((packed)) {
     uint8_t  channel_id;     ///< node flat channel_id
@@ -319,6 +337,105 @@ typedef struct __attribute__((packed)) {
  * RBN_OUTSTATE_F_FAILSAFE_ACTIVE. The hub MUST re-assert desired outputs at <= RBN_OUTPUT_FAILSAFE_MS/2 to
  * hold a non-failsafe state. Recovery: the next valid SET_OUTPUT clears failsafe. */
 #define RBN_OUTPUT_FAILSAFE_MS 5000
+
+/* ---- Node firmware update over ESP-NOW (Node 2) ----------------------------------------------------------------
+ * Stop-and-wait: the hub sends one block, the node writes it into its passive OTA slot and answers with the next
+ * offset it expects; a lost block or ACK is resent after a timeout. The SHA-256 of the whole image travels in the
+ * offer; the node checks it before it switches. After the restart the new image confirms itself once it hears its
+ * hub (bootloader rollback otherwise) and reports RBN_OTA_CONFIRMED. All frames are encrypted unicast. */
+#define RBN_OTA_BLOCK_MAX 200   ///< data bytes per OTA_BLOCK (header 12 + offset 4 + 200 fits the 250-byte frame)
+enum { RBN_OTA_TARGET_NODE = 1,        ///< the node image of this chip family (same role)
+       RBN_OTA_TARGET_HUB  = 2 };      ///< the hub image (role switch node → hub)
+enum { RBN_OTA_OK = 0, RBN_OTA_BUSY = 1, RBN_OTA_NO_SLOT = 2, RBN_OTA_BAD_SIZE = 3, RBN_OTA_WRITE_ERR = 4,
+       RBN_OTA_HASH_MISMATCH = 5, RBN_OTA_IMAGE_INVALID = 6, RBN_OTA_CONFIRMED = 7, RBN_OTA_ABORTED = 8 };
+/** @brief OTA_OFFER frame. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  ota_id;       ///< transfer id (echoed in every reply)
+    uint32_t  size;         ///< image size (bytes)
+    uint8_t   sha256[32];   ///< SHA-256 of the image
+    uint16_t  block;        ///< block size the hub uses (<= RBN_OTA_BLOCK_MAX)
+    uint8_t   target;       ///< RBN_OTA_TARGET_*
+} rbn_ota_offer_t;
+/** @brief OTA_ACCEPT frame. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  ota_id;       ///< the offer this answers
+    uint8_t   status;       ///< RBN_OTA_OK = ready (passive slot erased), else the refusal reason
+    uint32_t  next_off;     ///< offset the node expects first (0)
+} rbn_ota_accept_t;
+/** @brief OTA_BLOCK frame (data length = frame length - sizeof(rbn_ota_block_t)). */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  ota_id;       ///< transfer id
+    uint32_t  off;          ///< offset of data[0] in the image
+    uint8_t   data[];       ///< up to RBN_OTA_BLOCK_MAX bytes
+} rbn_ota_block_t;
+/** @brief OTA_BLOCK_ACK frame. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  ota_id;       ///< transfer id
+    uint32_t  next_off;     ///< next offset the node expects (= bytes written so far)
+    uint8_t   status;       ///< RBN_OTA_OK, or RBN_OTA_WRITE_ERR (transfer stops)
+} rbn_ota_ack_t;
+/** @brief OTA_DONE frame. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  ota_id;       ///< transfer id
+} rbn_ota_done_t;
+/** @brief OTA_RESULT frame. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  ota_id;       ///< transfer id (0 for the post-restart confirmation)
+    uint8_t   status;       ///< RBN_OTA_OK (verified, restarting), RBN_OTA_CONFIRMED, or an error
+    uint16_t  fw_ver;       ///< firmware version of the image now running (after the restart) or about to run
+    char      version[16];  ///< image descriptor version string of the running image
+} rbn_ota_result_t;
+
+/* ===== Node modules (Node 2): bus scan and module address change, done by the node itself ===== */
+enum { RBN_MOD_OP_SCAN = 1, RBN_MOD_OP_ADDRESS = 2 };
+/** @brief MODULE_RESULT status. */
+enum { RBN_MOD_OK = 0, RBN_MOD_NOT_FOUND = 1, RBN_MOD_TAKEN = 2, RBN_MOD_FAILED = 3, RBN_MOD_NOT_CONFIRMED = 4,
+       RBN_MOD_BAD_ARG = 5, RBN_MOD_BUSY = 6 };
+/** @brief Device kind in a scan. */
+enum { RBN_MOD_KIND_OTHER = 0, RBN_MOD_KIND_BASIC = 1, RBN_MOD_KIND_STD = 2 };
+/** @brief MODULE_CMD (hub->node, encrypted unicast). */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  cmd_id;       ///< echoed in the result
+    uint8_t   op;           ///< RBN_MOD_OP_*
+    uint8_t   from_addr;    ///< ADDRESS: the module's current address
+    uint8_t   to_addr;      ///< ADDRESS: the new address (0x08-0x77)
+} rbn_module_cmd_t;
+/** @brief One device found by a scan. */
+typedef struct __attribute__((packed)) {
+    uint8_t addr;           ///< 7-bit address
+    uint8_t kind;           ///< RBN_MOD_KIND_*
+    uint8_t n_i;            ///< current inputs (rbAmp), 0 otherwise
+    uint8_t ct0;            ///< CT model code of input 0 (BASIC; 0 = none set / not read)
+    uint8_t cls;            ///< sensor class (BASIC; 0 = unset: the module's settings page was reset)
+} rbn_module_dev_t;
+#define RBN_MOD_DEV_MAX 12
+/** @brief MODULE_RESULT (node->hub, encrypted unicast). After an address change inside 0x50-0x57 the node restarts
+ * to take the module set again. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint32_t  cmd_id;       ///< the MODULE_CMD this answers
+    uint8_t   op;           ///< RBN_MOD_OP_*
+    uint8_t   status;       ///< RBN_MOD_*
+    uint8_t   restarting;   ///< 1 = the node restarts now to take the new module set
+    uint8_t   n;            ///< devices in dev[]
+    rbn_module_dev_t dev[RBN_MOD_DEV_MAX];   ///< SCAN: what answers on the bus; ADDRESS: the module at its new address
+} rbn_module_result_t;
+
+/** @brief CHAN_LIST (node->hub, encrypted unicast; Node 2): the inputs the node has now, sent after it starts and every
+ * 10 minutes. A module added to a paired node (or moved to a new address) brings inputs the hub does not know yet;
+ * the hub adds them to the node's registry entry and creates their points. Inputs the hub already has are untouched. */
+typedef struct __attribute__((packed)) {
+    rbn_hdr_t h;            ///< common header
+    uint8_t   chan_count;   ///< entries in chans[]
+    rbn_pair_chan_t chans[];   ///< channel_id + ct_code, as in PAIR_REQ2
+} rbn_chan_list_t;
 
 /**
  * @brief Fill a frame header with the magic, protocol version and the given fields.

@@ -38,12 +38,17 @@ void rbevlog_add(const char *msg);
  *         copy the text and return at once. One listener; NULL removes it.
  *  @param[in] fn  Listener (msg, fail). */
 void rbevlog_set_listener(void (*fn)(const char *msg, bool fail, uint32_t seq));   /* seq = the line's log sequence */
-/** @brief This boot's ring lines after @p since as JSON {"type":"events","boot","first","next","more","lines":[{seq,ts,up,
- *         lvl,msg}]}; pass `next` as the next `since`. malloc'd; caller frees.
+/** @brief Lines after @p since as JSON {"type":"events","boot","first","next","more","lines":[{seq,ts,up,lvl,msg}]};
+ *         lines older than this boot's ring come from the files (event + FAIL, earlier boots too; those carry "boot").
+ *         Pass `next` as the next `since`. malloc'd; caller frees.
  *  @param since   Last seq already seen (0 = from the oldest line in RAM).
  *  @param limit   Lines at most (1..100).
  *  @param minlvl  0 all, 1 event + fail, 2 fail only. */
 char *rbevlog_json(uint32_t since, uint32_t limit, int minlvl);
+/** @brief Hosted builds (ESPHome owns Wi-Fi): log Wi-Fi state changes as event lines (disconnect + reason,
+ *         reconnection + failed attempts, a summary every 10 min while down). Call after the default event loop
+ *         exists. Idempotent. */
+void rbevlog_watch_wifi(void);
 /** @brief Register GET /api/v1/system/events (+ POST /api/v1/debug/cmd on debug builds) on the running web
  *         server. Logs an error if the server has no free URI handler slots. */
 void rbevlog_register_http(void);

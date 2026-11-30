@@ -18,7 +18,7 @@ Home Assistant is the interface.
 - **Your own build / reference:** [`esphome/README.md`](esphome/README.md) covers the YAML, entities, updating and
   troubleshooting. The `rbgrid_cmd` reference is [`esphome/RBGRID_CMD.md`](esphome/RBGRID_CMD.md).
 
-**Hardware:** an ESP32 hub with **16 MB flash and PSRAM**. Ready-made images exist for ESP32-WROVER and ESP32-S3 N16R8.
+**Hardware:** an ESP32 hub with **16 MB flash and PSRAM**. Ready-made images exist for ESP32-S3 N16R8 (every RBgrid hub board) and ESP32-WROVER (self-built hubs).
 Measurement comes from rbAmp I²C modules (<https://www.rbamp.com/?utm_source=github&utm_medium=referral&utm_campaign=rbgrid>).
 
 **Licence:** MIT (see `LICENSE`). Third-party parts keep their own licences (see `NOTICE`).

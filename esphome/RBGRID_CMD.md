@@ -1,6 +1,6 @@
 # `rbgrid_cmd`: the RBgrid command action (ESPHome build)
 
-**Status:** 1.2.0-dev, branch `dev/esphome`, 2026-11-10. Owner: rbgrid-dev:root. Checked on the ESP32-S3 test board over the native API.
+**Status:** 1.3.1. Checked on ESP32-S3 boards over the native API (with and without the statistics chip, modules on both I²C buses, a Node 2 with four modules: firmware update from a link and from the release list, module scan and address change).
 
 The ESPHome build has no RBgrid web server. Everything the web app does through HTTP goes through one API action:
 
@@ -61,8 +61,8 @@ The command format is the same as RBgrid's MQTT `cmd` channel (`rbgrid_command_d
 | `economics` | `/api/v1/economics` | `"unit":"0100"` |
 | `summary` | `/api/v1/summary` | `"unit"`, `"period"` (hour/day/month…), `"from"`, `"to"` (unix) |
 | `i2c` | `/api/v1/i2c`: buses, board pin profile, modules | |
-| `espnow` | `/api/v1/espnow`: nodes, pairing state. `nodes_total` / `nodes_online` = paired nodes / online now; `paired_count` = nodes paired in the current pairing window (a restart gives them their points) | |
-| `events` | The device's event log since a cursor: `"since":seq` (0 = oldest in RAM), `"limit"` ≤ 100 (default 50), `"level"` `event` (default: events + fails) \| `fail` \| `all`. Reply `{"type":"events","boot","first","next","more","lines":[{"seq","ts","up","lvl","msg"}]}`; pass `next` as the next `since`. This boot's RAM ring only. Use it after a reconnect to pick up what fired while HA was away (boot lines go out before HA connects) | |
+| `espnow` | `/api/v1/espnow`: nodes, pairing state. `nodes_total` / `nodes_online` = paired nodes / online now; `paired_count` = nodes paired in the current pairing window (a restart gives them their points). Per node: `fw`, and from Node 2 on `version` (image version) and `chip` (`esp32` / `esp32s3`: which node image it takes); `node_ota` = the last node firmware update | |
+| `events` | The device's event log since a cursor: `"since":seq` (0 = the oldest kept line), `"limit"` ≤ 100 (default 50), `"level"` `event` (default: events + fails) \| `fail` \| `all`. Reply `{"type":"events","boot","first","next","more","lines":[{"seq","ts","up","lvl","msg"}]}`; pass `next` as the next `since`. Lines of earlier boots come from the log kept across restarts (event and `FAIL` lines; each carries its `boot` number), then this boot's lines. Use it after a reconnect to pick up what fired while HA was away (boot lines go out before HA connects) | |
 | `price` | Dynamic prices: state, the HA store and the resolved price per 15-min period (see "Dynamic prices") | |
 | `time` | The hub's own time zone (tariff zones, local days, cheap windows): `{"type":"time","timezone","time_valid","now","local"}`. A fresh hub runs on `UTC0` until a zone is set | |
 | `dynprice` | Price provider config, status and the provider catalogue (see "Dynamic prices") | |
@@ -73,14 +73,20 @@ The command format is the same as RBgrid's MQTT `cmd` channel (`rbgrid_command_d
 |---|---|
 | `{"cmd":"set","section":"tariff","data":{...}}` | Apply + save a tariff plan. `data` = the whole `get tariff` reply, or `{"list":[plan]}`, or one plan object (as in `list[0]`). The plan is merged into the running one: fields left out keep their values, zones and fixed payments are rebuilt from the body |
 | `{"cmd":"set","section":"units","data":{...}}` | Save the whole points config (applies after a restart) |
-| `{"cmd":"set","section":"i2c","data":{"op":"scan","bus":0}}` | Devices answering on a bus |
-| `{"cmd":"set","section":"i2c","data":{"op":"add","bus":0,"addr":80}}` | Add a scanned rbAmp module |
+| `{"cmd":"set","section":"i2c","data":{"op":"scan","bus":0}}` | Devices answering on a bus (`bus` 0 or 1) |
+| `{"cmd":"set","section":"i2c","data":{"op":"add","bus":0,"addr":80}}` | Add a scanned rbAmp module on bus 0 or 1; up to eight modules per hub, in any split |
 | `{"cmd":"set","section":"i2c","data":{"op":"address","module":0,"addr":81}}` | Change a module's address |
-| `{"cmd":"set","section":"i2c","data":{"op":"pins","bus":0,"sda":8,"scl":9}}` | Bus pins (after a restart) |
+| `{"cmd":"set","section":"i2c","data":{"op":"pins","bus":1,"sda":17,"scl":18}}` | Bus pins, checked against the board's pin profile (`get i2c` lists `pins_ok` and `pins_reserved`). Bus 1 works once it has pins. Applies after a restart |
+| `{"cmd":"set","section":"i2c","data":{"op":"bus","module":0,"bus":1}}` | The module's cable was moved to the other bus (same address): its points and history stay |
 | `{"cmd":"set","section":"i2c","data":{"op":"pause","module":0,"seconds":120}}` | Test only: stop polling a module for up to 3600 s (0 = resume). A poll hole: `Modules online` drops, the event log gets "poll paused / resumed (test)"; no `module_absent` (a real unplug raises that) |
-| `{"cmd":"set","section":"espnow","data":{"action":"pair","seconds":180}}` | ESP-NOW actions (`pair`, `pair_cancel`, `configure`, `remove`, `disable`, `enable`, `latch`) |
+| `{"cmd":"set","section":"espnow","data":{"action":"pair","seconds":180}}` | ESP-NOW actions (`pair`, `pair_cancel`, `configure`, `remove`, `disable`, `enable`, `latch`, `ota`, `ota_check`, `module`) |
 | `{"cmd":"set","section":"espnow","data":{"action":"configure","mac":"E8:DB:84:3D:42:E8","config":{"period_s":900,"channels":[{"ch":5,"enabled":false}]}}}` | A node's input settings. `channels[]`: `ch` (the node's channel id, as `get espnow` lists it), optional `enabled`, optional `ct_code` 1…7; only the listed channels change. `period_s` is optional and must be 900. `channels` may also sit next to `action` without `config`. At least one channel must stay on. Applies when the node acknowledges (`config_state` pending → applied in `get espnow`) |
 | `{"cmd":"set","section":"espnow","data":{"action":"disable","mac":"…"}}` | `disable` / `enable` / `remove` a node by `mac`; `pair` opens the window for `seconds`; `latch` closes the current period on every node now |
+| `{"cmd":"set","section":"espnow","data":{"action":"ota","mac":"…","url":"https://…/node.bin","sha256":"…"}}` | Update one paired node's firmware. The hub downloads the image from `url` (http or https, up to 255 characters, redirects followed), checks it against `sha256` when given (64 hex digits), and sends it to the node over ESP-NOW. The reply only says it started; follow `node_ota` in `get espnow`: `state` downloading → offer → sending → verifying → restarting → confirmed, or failed with `message`; `received` / `size` while downloading, `sent` while sending. One node at a time. The hub refuses while its own update is unconfirmed (60 s after a restart); the hub's own update stops a node transfer that has not finished sending, and the node keeps its running image |
+| `{"cmd":"set","section":"espnow","data":{"action":"ota_check"}}` | The hub reads the node firmware manifest of the latest RBgrid release (`https://github.com/rb-amp/RBgrid/releases/latest/download/node-manifest.json`; `"manifest_url"` reads another one). Result in `node_latest` of `get espnow`: `state` checking → ok / failed (`message`), `images[]` with `chip`, `version`, `url`, `sha256`, `summary` |
+| `{"cmd":"set","section":"espnow","data":{"action":"ota","mac":"…","latest":true}}` | Update the node to the manifest's image for its `chip` (after `ota_check`); the rest as `ota` with a `url` |
+| `{"cmd":"set","section":"espnow","data":{"action":"module","mac":"…","op":"scan"}}` | The node scans its own I2C bus. Follow `node_module` in `get espnow`: `state` waiting → done (or `no answer` after 15 s), then `devices[]` with `addr`, `addr_hex`, `kind` (`rbamp_basic` / `rbamp_std` / `other`) and `inputs` |
+| `{"cmd":"set","section":"espnow","data":{"action":"module","mac":"…","op":"address","from":"0x54","to":"0x55"}}` | The node changes a module's address (numbers or `"0x.."` strings, 0x08-0x77), checked by the module's UID. `node_module.ok` / `message`; after a change that touches 0x50-0x57 the node restarts to take its modules (`node_restarting`). The node keeps each module's inputs by its UID, so a readdressed module keeps its points and history. Inputs the node has and the hub does not (a module added to the node) are added with their points by themselves within a minute of the node's start |
 | `{"cmd":"set","section":"price","data":{"buy":0.12,"sell":0.05,"from":unix,"until":unix}}` | Home Assistant price push for [`from`, `until`); `"prices":[...]` sets many at once, `{"clear":true}` drops them all. See "Dynamic prices" |
 | `{"cmd":"set","section":"time","data":{"timezone":"CST-8"}}` | The hub's time zone, a POSIX TZ with an offset (`"CET-1CEST,M3.5.0,M10.5.0/3"`, `"<UTC+9>-9"`); saved and applied at once. Names like `Asia/Shanghai` are refused |
 | `{"cmd":"set","section":"dynprice","data":{...}}` | Price providers (primary / backup), zone, contract formula. See "Dynamic prices" |
@@ -99,7 +105,7 @@ These are the web app's point routes. The reply carries `data.code` (HTTP-style)
 
 ### Dynamic prices: providers, `dynprice`, `price`
 
-Design: `hello_world/documents/architecture/DYNAMIC_TARIFFS_DESIGN.md`. The hub owns the price loop. The user picks a
+The hub owns the price loop. The user picks a
 **primary** and an optional **backup** provider. For each 15-min period the hub uses a primary entry if one covers
 the period's midpoint, else a backup entry, else the tariff plan's zone.
 
@@ -289,13 +295,13 @@ Energy and money per stored period, joined on the device:
 - **Resolution:** the hour is the finest stored period. 15-minute periods are live only and are not kept in flash.
 - About 40 bytes per row; more than ~90 rows arrive in parts.
 
-## Entities (S3 test YAML, `esphome/rbgrid-hub-s3.yaml`)
+## Entities (ready-made config, `esphome/rbgrid-hub-esp32s3.yaml`)
 
 | Entity | Class |
 |---|---|
 | Grid power | W, power, measurement |
-| Energy in / out | Wh, energy, total_increasing (lifetime, grid boundary) |
-| Energy in / out today | Wh, energy, total_increasing (restarts at midnight) |
+| Energy in / out | kWh, energy, total_increasing (lifetime, grid boundary) |
+| Energy in / out today | kWh, energy, total_increasing (restarts at midnight) |
 | Cost, Export value | currency, monetary, **total** (lifetime) |
 | Cost today, Export value today | currency, total_increasing, no device class (ESPHome has no `last_reset`) |
 | Buy price (all-in: fees + VAT), Sell price | currency/kWh, measurement; rounded to 5 decimals on the device (float32 transport noise remains below that) |
@@ -316,7 +322,6 @@ Energy in/out **today** also qualify in the Energy dashboard pickers; pick the l
 
 Energy steps at the 15-minute period boundaries: the module counters are the truth, and a period is booked when it closes. The money unit is fixed at build time (`currency:` in YAML) and must match the tariff plan's currency; the device logs a warning if they differ.
 
-docs: none (internal; user docs when an ESPHome build ships)
 
 ## Events: `esphome.rbgrid_event`
 

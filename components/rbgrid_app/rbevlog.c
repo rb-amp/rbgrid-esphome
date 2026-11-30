@@ -36,6 +36,9 @@
 #include "esp_littlefs.h"
 #include "esp_system.h"
 #include "esp_ota_ops.h"
+#include "esp_event.h"
+#include "esp_wifi.h"
+#include "esp_now_hub.h"
 #include "cJSON.h"
 #include "rbpower.h"
 #include "rbhome_types.h"
@@ -143,7 +146,9 @@ void rbevlog_add(const char *msg)
 }
 
 /* ---- files ---- */
-/* Lines of this boot's ring after `since` (seq), as JSON for hosts without the HTTP endpoint (ESPHome → HA). */
+static void ev_path(char *p, size_t n, int i);
+/* Lines after `since` (seq), as JSON for hosts without the HTTP endpoint (ESPHome → HA): lines older than this
+ * boot's ring come from the files (event + FAIL lines of earlier boots too, each with its boot number), then the ring. */
 char *rbevlog_json(uint32_t since, uint32_t limit, int minlvl)
 {
     if (limit < 1) limit = 1;
@@ -153,11 +158,44 @@ char *rbevlog_json(uint32_t since, uint32_t limit, int minlvl)
     cJSON_AddStringToObject(o, "type", "events");
     cJSON_AddNumberToObject(o, "boot", s_boot);
     uint32_t last = since; bool more = false;
-    if (s_ring) {
+    if (s_ring && s_persist_ok && minlvl >= 0) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        uint32_t ram_first = s_base + oldest_k() + 1;
+        xSemaphoreGive(s_mtx);
+        if (since + 1 < ram_first) {   /* the files hold older event / FAIL lines (not the periodic trace) */
+            char *line = malloc(EV_MSG + 64);
+            for (int i = EV_FILES - 1; line && i >= 0 && !more; i--) {
+                char p[24]; ev_path(p, sizeof(p), i);
+                FILE *f = fopen(p, "r");
+                if (!f) continue;
+                while (fgets(line, EV_MSG + 64, f)) {
+                    unsigned long sq, b, ts, up; unsigned lvl; int off = 0;
+                    if (sscanf(line, "%lu %lu %lu %lu %u %n", &sq, &b, &ts, &up, &lvl, &off) < 5 || !off) continue;
+                    if (sq <= since || sq >= ram_first || (int)lvl < minlvl) continue;
+                    if ((uint32_t)cJSON_GetArraySize(a) >= limit) { more = true; break; }
+                    char *msg = line + off; size_t ml = strlen(msg);
+                    while (ml && (msg[ml - 1] == '\n' || msg[ml - 1] == '\r')) msg[--ml] = 0;
+                    cJSON *e = cJSON_CreateObject();
+                    cJSON_AddNumberToObject(e, "seq", sq);
+                    cJSON_AddNumberToObject(e, "boot", b);
+                    cJSON_AddNumberToObject(e, "ts", ts);
+                    cJSON_AddNumberToObject(e, "up", up);
+                    cJSON_AddStringToObject(e, "lvl", lvl == LVL_FAIL ? "fail" : lvl == LVL_EVENT ? "event" : "periodic");
+                    cJSON_AddStringToObject(e, "msg", msg);
+                    cJSON_AddItemToArray(a, e);
+                    last = sq;
+                }
+                fclose(f);
+            }
+            free(line);
+        }
+    }
+    if (s_ring && !more) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         uint32_t first_seq = s_base + oldest_k() + 1;
         cJSON_AddNumberToObject(o, "first", first_seq);           /* older lines are only in the files (HTTP) */
-        uint32_t k = (since >= s_base) ? since - s_base : 0;
+        uint32_t from = last > since ? last : since;   /* past the file lines already emitted */
+        uint32_t k = (from >= s_base) ? from - s_base : 0;
         if (k < oldest_k()) k = oldest_k();
         for (; k < s_count; k++) {
             const ev_slot_t *sl = &s_ring[k % s_nslots];
@@ -184,6 +222,82 @@ char *rbevlog_json(uint32_t since, uint32_t limit, int minlvl)
 }
 
 static void ev_path(char *p, size_t n, int i) { snprintf(p, n, EV_DIR "/ev%d.log", i); }
+
+/* ---- Wi-Fi status lines (hosted builds: the host owns Wi-Fi, so the core logs what the driver reports) ----
+ * One line per state change: the first disconnect after a connection with its reason, the reconnection with the
+ * number of failed attempts and the last reason, and every 10 min still down a summary. Event lines reach the files,
+ * so the story of a Wi-Fi outage is there after the reset that ended it. */
+static volatile uint32_t s_wf_fails, s_wf_last_reason;
+static volatile int64_t  s_wf_down_us;   /* 0 = connected (or never connected yet) */
+static volatile bool     s_wf_was_up;
+static void wifi_ev(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    char l[160];
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
+        s_wf_last_reason = d ? d->reason : 0;
+        if (s_wf_down_us == 0 && s_wf_was_up) {
+            s_wf_down_us = esp_timer_get_time(); s_wf_fails = 0;
+            snprintf(l, sizeof(l), "wifi: disconnected, reason %lu (rssi %d)", (unsigned long)s_wf_last_reason, d ? d->rssi : 0);
+            rbevlog_add(l);
+        } else s_wf_fails++;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        if (s_wf_down_us) {
+            snprintf(l, sizeof(l), "wifi: connected again after %lu s, %lu failed attempt(s), last reason %lu",
+                     (unsigned long)((esp_timer_get_time() - s_wf_down_us) / 1000000LL), (unsigned long)s_wf_fails,
+                     (unsigned long)s_wf_last_reason);
+            rbevlog_add(l);
+        } else if (!s_wf_was_up) {
+            wifi_ap_record_t ap; uint8_t ch = 0;
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ch = ap.primary;
+            snprintf(l, sizeof(l), "wifi: connected (channel %u)", (unsigned)ch);
+            rbevlog_add(l);
+        }
+        s_wf_down_us = 0; s_wf_was_up = true;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        rbevlog_add("wifi: IP address lost");
+    }
+}
+static void wifi_tick(void *arg)
+{
+    static uint32_t n = 0, b0, r0, s0, p0;
+    if (++n % 10) return;   /* every 10 min */
+    int64_t d = s_wf_down_us;
+    char l[180];
+    if (!d) {   /* up: the radio's pulse — AP beacon RSSI (frozen = nothing received) and ESP-NOW frames both ways */
+        wifi_ap_record_t ap; int rssi = 0; uint8_t ch = 0;
+        bool assoc = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+        if (assoc) { rssi = ap.rssi; ch = ap.primary; }
+        uint8_t ech = 0; uint32_t b = 0, r = 0, st = 0, pr = 0, pi = 0, uc = 0; float i0, i1, sd;
+        if (esp_now_hub_running()) esp_now_hub_get_stats(&ech, &b, &r, &st, &i0, &i1, &sd, &uc, &pr, &pi);
+        snprintf(l, sizeof(l), "wifi: up %s rssi %d ch %u | espnow 10 min: beacons +%lu rt +%lu stats +%lu periods +%lu | heap int %u min %u",
+                 assoc ? "assoc" : "NOT-assoc", rssi, (unsigned)ch, (unsigned long)(b - b0), (unsigned long)(r - r0),
+                 (unsigned long)(st - s0), (unsigned long)(pr - p0),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+        b0 = b; r0 = r; s0 = st; p0 = pr;
+        if (s_wf_was_up) rbevlog_add(l);
+        return;
+    }
+    snprintf(l, sizeof(l), "wifi: still disconnected after %lu min, %lu failed attempt(s), last reason %lu, heap int %u min %u",
+             (unsigned long)((esp_timer_get_time() - d) / 60000000LL), (unsigned long)s_wf_fails, (unsigned long)s_wf_last_reason,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    rbevlog_add(l);
+}
+void rbevlog_watch_wifi(void)
+{
+    static bool on = false;
+    if (on) return;
+    if (esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_ev, NULL, NULL) != ESP_OK ||
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_ev, NULL, NULL) != ESP_OK ||
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_ev, NULL, NULL) != ESP_OK) {
+        ESP_LOGW(TAG, "wifi status lines off (event loop not ready)");
+        return;
+    }
+    static esp_timer_handle_t t;
+    const esp_timer_create_args_t ta = { .callback = wifi_tick, .name = "evwifi" };
+    if (esp_timer_create(&ta, &t) == ESP_OK) esp_timer_start_periodic(t, 60LL * 1000000LL);
+    on = true;
+}
 
 /** Rotate the files when ev0.log reached EV_FILE_MAX: drop the oldest, shift ev<i> to ev<i+1>. */
 static void rotate_if_full(void)

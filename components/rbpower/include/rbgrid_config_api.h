@@ -156,8 +156,6 @@ extern "C"
     typedef struct
     {
         bool external_flash_available; ///< External flash chip detected and usable.
-        bool otp_validated;            ///< OTP validation passed.
-        uint32_t device_serial;        ///< Device serial number read from OTP (0 if unavailable).
         bool config_partition_mounted; ///< Configuration partition is mounted.
         size_t config_partition_size;  ///< Configuration partition size, bytes.
         size_t config_used_space;      ///< Used space in the configuration partition, bytes.
@@ -556,6 +554,13 @@ extern "C"
      *         is destroyed or consumed), or NULL if absent.
      */
     rbpower_unit_definition_t* rbgrid_config_unit_def_mutable(rbgrid_config_handle_t config, int unit_uid);
+
+    /**
+     * @brief Give every builder unit without a point slug one derived from its name (unique, not tombstoned).
+     * @param[in] config Configuration handle.
+     * @return Number of units that got a slug.
+     */
+    int rbgrid_config_backfill_points(rbgrid_config_handle_t config);
 
     // ========== TARIFF BUILDER ==========
 
@@ -1155,17 +1160,6 @@ extern "C"
      */
     bool rbgrid_flash_is_available(void);
 
-    /**
-     * @brief Check the OTP validation status.
-     * @return true if OTP validation passed, false otherwise.
-     */
-    bool rbgrid_otp_is_validated(void);
-
-    /**
-     * @brief Get the device serial number.
-     * @return Device serial number from OTP, or 0 on error.
-     */
-    uint32_t rbgrid_get_device_serial(void);
 
     /**
      * @brief Get the extended external flash status.

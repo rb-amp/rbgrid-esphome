@@ -297,9 +297,64 @@ esp_err_t rbpower_flash_buffer_write_record_set_ex(
     //  (b) while the wall clock has never synced (the records carry uptime timestamps) — on the
     //      first SNTP sync the uptime timestamps are re-stamped to epoch and the queue is flushed.
 
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+    // On-flash format is v4: assemble v4 records from (transfer struct + meta) and write
+    // them at the v4 strides. Fresh writes: the v4 converters fill the payload, then the header
+    // is REBUILT (they mark MIGRATED, which is wrong for live records), and precise meta values
+    // replace the whole-Wh / rounded-cent transfer fields when provided.
+    {
+        rbstats_electrical_v4_t ev4;
+        rbstats_energy_v4_t     nv4;
+        rbstats_econ_v4_t       cv4;
+        rbstats_v4_conv_electrical(electrical, period, &ev4);
+        rbstats_v4_conv_energy(energy, period, &nv4);
+        rbstats_v4_conv_econ(economics, period, &cv4);
+
+        rbstats_v4_hdr_t h;
+        h.ts  = electrical->timestamp;
+        h.dur = (meta && meta->dur) ? meta->dur : rbstats_v4_nominal_dur(period);
+        h.q   = meta ? meta->q : 0;
+        h.res = meta ? meta->res : 0;
+        ev4.h = h;
+        nv4.h = h;
+        cv4.h = h;
+        if (meta) {
+            nv4.et_in_mwh  = meta->et_in_mwh;
+            nv4.et_out_mwh = meta->et_out_mwh;
+            cv4.plan_id    = meta->plan_id;
+            cv4.plan_ver   = meta->plan_ver;
+            if (meta->precise) {
+                nv4.ec_mwh  = meta->ec_mwh;
+                nv4.es_mwh  = meta->es_mwh;
+                cv4.c_cents = meta->c_cents;
+                cv4.r_cents = meta->r_cents;
+            }
+        }
+
+        ESP_LOGI(TAG, "Writing v4 set: unit=0x%04X, period=%d dur=%lu q=0x%X",
+                 (unsigned)unit_id, (int)period, (unsigned long)h.dur, (unsigned)h.q);
+        if (!(*done_mask & 1)) {
+            ret = rbpower_flash_write_record(unit_id, period, RBPOWER_DATA_TYPE_ELECTRICAL, &ev4, sizeof(ev4));
+            if (ret != ESP_OK) { ESP_LOGE(TAG, "v4 ELECTRICAL write failed: %s", esp_err_to_name(ret)); return ret; }
+            *done_mask |= 1;
+        }
+        if (!(*done_mask & 2)) {
+            ret = rbpower_flash_write_record(unit_id, period, RBPOWER_DATA_TYPE_ENERGY, &nv4, sizeof(nv4));
+            if (ret != ESP_OK) { ESP_LOGE(TAG, "v4 ENERGY write failed: %s", esp_err_to_name(ret)); return ret; }
+            *done_mask |= 2;
+        }
+        if (!(*done_mask & 4)) {
+            ret = rbpower_flash_write_record(unit_id, period, RBPOWER_DATA_TYPE_ECONOMICS, &cv4, sizeof(cv4));
+            if (ret != ESP_OK) { ESP_LOGE(TAG, "v4 ECONOMICS write failed: %s", esp_err_to_name(ret)); return ret; }
+            *done_mask |= 4;
+        }
+        return ESP_OK;
+    }
+#else
     // v3: metadata is plumbed to this point but NOT serialized — the raw transfer structs below
     // ARE the on-flash records in the v3 format.
     (void)meta;
+#endif
 
     ESP_LOGI(TAG, "Writing basic set: unit=0x%04X, period=%d", (unsigned)unit_id, (int)period);
 

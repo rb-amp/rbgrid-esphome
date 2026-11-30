@@ -49,6 +49,24 @@ menu "RBPower Configuration"
             firmware, where core 1 is otherwise free. A host that runs its own loop on core 1 (ESPHome: loopTask,
             priority 1) sets it higher (5), so the poll cadence and the energy timestamps don't wait for the host.
 
+    config RBGRID_STATS_ESPHOME_V3_MARKER
+        bool "Hosted (ESPHome) build: a stats marker 4 without /stats_v4ok means v3 records (ESPHome 1.2.0)"
+        default n
+        help
+            The ESPHome 1.2.0 images wrote v3 history records under a format marker of 4 (their source package
+            had the v4 layout folded out). With this on, such a region is migrated v3 -> v4 by the standard
+            migrator on the first start; every region this build leaves in v4 gets /stats_v4ok. The ESPHome
+            component turns it on; standalone builds never had that state.
+
+    config RBGRID_EXTFLASH_TEST_MIN_KB
+        int "Bench only: adopt an external statistics chip smaller than the internal region (KB, 0 = off)"
+        range 0 16384
+        default 0
+        help
+            0 (product): the external chip takes the statistics only when its region is larger than the internal
+            stats partition. A bench build sets e.g. 1024 to test with a 4 MB chip; the one-time copy then refuses
+            (statistics stay internal) if the recorded history does not fit on the chip.
+
     config RBGRID_PANIC_FORENSICS
         bool "Record the crash PC/backtrace in RTC memory for the next boot's event log"
         default y
@@ -66,5 +84,33 @@ menu "RBPower Configuration"
             Another label (e.g. "rbnvs" in a build hosted by ESPHome) keeps this data in its own partition,
             so a host that erases the default NVS cannot take it. The partition must exist in the partition
             table. Wi-Fi credentials and the Wi-Fi driver's own data stay in the default "nvs".
+
+    config RBGRID_LED_GREEN_GPIO
+        int "Status LED: green GPIO (-1 = none)"
+        range -1 48
+        default 4 if IDF_TARGET_ESP32S3
+        default -1
+        help
+            Green status LED (active high). The hub's state: setup, Wi-Fi, pairing windows, heartbeat.
+    config RBGRID_LED_RED_GPIO
+        int "Status LED: red GPIO (-1 = none)"
+        range -1 48
+        default 5 if IDF_TARGET_ESP32S3
+        default -1
+        help
+            Red status LED (active high). Faults, warnings and events as numbered flash groups.
+
+    config RBGRID_BUS1_DEFAULT_SDA_GPIO
+        int "I2C bus 1 default SDA GPIO (-1 = bus 1 off until its pins are set)"
+        range -1 48
+        default -1
+        help
+            Bus 1 pins a new hub starts with (a fresh config or after a factory reset). -1: bus 1 stays off until
+            its pins are set in the web app or the API. A board with bus-1 sockets sets its pair here, e.g. the
+            RBgrid Mini Hub: SDA 17 / SCL 18. A hub with a saved config keeps its own bus-1 pins.
+    config RBGRID_BUS1_DEFAULT_SCL_GPIO
+        int "I2C bus 1 default SCL GPIO (-1 = bus 1 off until its pins are set)"
+        range -1 48
+        default -1
 
 endmenu # RBPower Configuration

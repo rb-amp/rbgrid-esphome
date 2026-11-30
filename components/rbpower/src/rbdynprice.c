@@ -10,6 +10,7 @@
  * 15-min period. Stores live in PSRAM when there is one; a spinlock guards them (lookups are a few hundred
  * compares). The stores are saved to NVS after a change, so a night reboot keeps the prices.
  */
+#include "esp_attr.h"   /* EXT_RAM_BSS_ATTR: large zero-init arrays in PSRAM (internal RAM is short on ESP32) */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -490,9 +491,14 @@ static void st_load_all(void)
 
 /* ============================================ HA store API ========================================== */
 
+bool rbdynprice_entry_ok(float buy, float sell, uint32_t from, uint32_t until)
+{
+    return !(isnan(buy) || buy < -100.0f || buy > 100.0f || until <= from || (!isnan(sell) && (sell < -100.0f || sell > 100.0f)));
+}
+
 esp_err_t rbdynprice_ha_put(float buy, float sell, uint32_t from, uint32_t until)
 {
-    if (isnan(buy) || buy < -100.0f || buy > 100.0f || until <= from || (!isnan(sell) && (sell < -100.0f || sell > 100.0f)))
+    if (!rbdynprice_entry_ok(buy, sell, from, until))
         return ESP_ERR_INVALID_ARG;
     if (!s_st[ST_HA].e) return ESP_ERR_INVALID_STATE;
     portENTER_CRITICAL(&s_st_mux);
@@ -514,7 +520,7 @@ void rbdynprice_set_ha_present(bool present) { s_ha_present = present; }
 #define PLOG_DAYS  40
 #define PLOG_SLOTS 100            /* 96 + DST days */
 typedef struct { uint16_t slot; uint8_t prov; uint8_t flags; float buy, sell; } plog_rec_t;   /* flags bit0 hourly_mean */
-static plog_rec_t s_plog[PLOG_SLOTS];
+EXT_RAM_BSS_ATTR static plog_rec_t s_plog[PLOG_SLOTS];
 static int s_plog_n = 0;
 static uint32_t s_plog_day = 0;   /* UTC day number of s_plog[] */
 static uint32_t s_plog_last_b = 0;
@@ -1218,7 +1224,7 @@ cJSON *rbdynprice_price_json(uint32_t from, uint32_t until)
     uint32_t vu = rbdynprice_valid_until();
     cJSON_AddNumberToObject(o, "valid_until", vu);
     cJSON_AddStringToObject(o, "currency", rbpower_tariff_currency());
-    /* the HA store, legacy shape (svc-ha reads it back) */
+    /* the HA store, legacy shape (the Home Assistant integration reads it back) */
     cJSON *a = cJSON_AddArrayToObject(o, "prices");
     dp_entry_t *tmp = malloc(RBDP_STORE_MAX * sizeof(dp_entry_t));
     int n = 0;

@@ -39,7 +39,7 @@
  * which translate the same absolute offsets to the internal partition (or pass through to the
  * external chip when it is attached). The `handle` argument becomes an opaque non-NULL token —
  * existing `if (!flash) return` guards keep working; nothing dereferences it here.
- * NOTE: otp_external_flash_test.c is NOT seamed — OTP runs only against a real external chip. */
+ * NOTE: ext_flash_spi.c (the SPI bring-up) is NOT seamed: it drives the real external chip. */
 #include "rbstorage_media.h"
 #include "rbstats_migrate.h"   /* deferred breaking-format migration engine */
 /** @brief File-local reroute: read @p len bytes at absolute stats offset @p addr via rbstorage_media (handle @p h ignored). */
@@ -127,8 +127,13 @@ int rbpower_flash_writers_waiting(void) { return g_flash_writers_waiting; }
  * FIXED SLOT SYSTEM
  * ================================================================================================ */
 
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+/** @brief Per-unit slot size in KB. v4: 320 KB = 80 data sectors (11 slots on a 4 MB chip). */
+#define RBPOWER_SLOT_SIZE_KB 320
+#else
 /** @brief Per-unit slot size in KB (pre-v4 layout): 208 KB = 52 sectors. */
 #define RBPOWER_SLOT_SIZE_KB 208         // Slot size: 208 KB (52 sectors). Footprint after the
+#endif
                                          // quality/direction removal + HOUR 60-day retention:
                                          // HOUR 22 + DAY 6 + WEEK 6 + MONTH 6 + YEAR 4 =
                                          // 44 sectors used, 8 sectors margin. (Was 50 with QUAL/DIR.)
@@ -1106,23 +1111,12 @@ static esp_err_t close_sector(const rbpower_buffer_runtime_t* buffer, uint16_t s
  * API FOR CHECKING FLASH AVAILABILITY
  * ================================================================================================ */
 
-// Stats-write gating:
-//  - g_ext_flash_enabled: user/runtime "use external flash" switch → satisfies "if available AND
-//    ENABLED → write". Default ON (use the chip whenever it's present and valid).
-//  - g_ext_flash_enforce_otp: when true, a chip that FAILS OTP authenticity (foreign / not the
-//    prepared chip) is treated as unavailable for stats → anti-foreign-chip enforcement.
-//    DEFAULT OFF (design decision): for an energy-metering product,
-//    continuity of stored history outweighs the anti-foreign-chip gate — a device that ships with
-//    a generic / un-OTP-provisioned NOR must still persist its energy history, not silently lose
-//    it. OTP enforcement stays available as an OPT-IN (rbpower_flash_set_enforce_otp(true)) for a
-//    secure/premium SKU that provisions its chips. Boot still soft-fails either way.
+// Stats-write gating: g_ext_flash_enabled = runtime "persist statistics" switch (default ON). There is no
+// chip authenticity check: the source is open, any W25Q-class chip is accepted.
 static bool g_ext_flash_enabled     = true;
-static bool g_ext_flash_enforce_otp = false;   // history continuity > authenticity gate
 
 void rbpower_flash_set_enabled(bool enabled)      { g_ext_flash_enabled = enabled; }
-void rbpower_flash_set_enforce_otp(bool enforce)  { g_ext_flash_enforce_otp = enforce; }
 bool rbpower_flash_get_enabled(void)              { return g_ext_flash_enabled; }
-bool rbpower_flash_get_enforce_otp(void)          { return g_ext_flash_enforce_otp; }
 
 bool rbpower_flash_is_available(void)
 {
@@ -1141,8 +1135,8 @@ bool rbpower_flash_is_available(void)
         return false;
     }
 
-    // #2: reject a foreign/un-prepared chip — OTP authenticity must pass when enforced.
-    if (g_ext_flash_enforce_otp && !flash_state->status.otp_validated) {
+    // No statistics medium (the adopted external chip is missing): RAM-only.
+    if (rbmedia_mode() == RBMEDIA_NONE) {
         return false;
     }
 
@@ -1185,6 +1179,8 @@ int rbpower_flash_max_usable_slots(void)
 
 /** @brief LittleFS path of the stats record-format marker (config partition): one uint32 = format version. */
 #define STATS_FORMAT_MARKER_FILE "/stats_fmt"
+/** @brief LittleFS path of the hosted-build stamp: this region's marker of 4 is a real v4 (CONFIG_RBGRID_STATS_ESPHOME_V3_MARKER). */
+#define STATS_V4OK_FILE "/stats_v4ok"
 
 /* Auto-migrate the STATS region when the on-flash record format changes (non-destructive
  * within the compatibility window).
@@ -1222,6 +1218,44 @@ static bool stats_region_has_data(void)
     return false;
 }
 
+#if CONFIG_RBGRID_STATS_ESPHOME_V3_MARKER
+/* Which record layout the region holds, judged from the records in every initialized sector (no slot positions:
+ * the layouts place slots differently). Records start at a sector's data start and begin with their epoch
+ * timestamp. v3 records are 16 (energy, economics) or 32 bytes (electrical); v4 records 31, 41 or 43 bytes.
+ * Strong: a second timestamp at 16/32 (v3) or 31/41/43 (v4). Weak (one record): written length > 32 (v4) or
+ * <= 16 (v3). Strong votes win, then weak ones. @return 1 = v3, 0 = v4, -1 = can't tell. */
+static int stats_region_layout_v3(void)
+{
+    esp_flash_t* fh = get_external_flash_handle();
+    if (!fh) return -1;
+    uint32_t size = (rbmedia_mode() == RBMEDIA_INTERNAL) ? rbmedia_stats_region_size() : PARTITION_STATS_SIZE;
+    { external_flash_state_t* fs = external_flash_get_state();
+      if (rbmedia_mode() != RBMEDIA_INTERNAL && fs && fs->partitions.stats_size > 0) size = fs->partitions.stats_size; }
+    int s3 = 0, s4 = 0, w3 = 0, w4 = 0;
+    uint8_t b[64];
+    for (uint32_t off = 0; off + RBPOWER_FLASH_SECTOR_SIZE <= size; off += RBPOWER_FLASH_SECTOR_SIZE) {
+        uint32_t base = PARTITION_STATS_OFFSET + off;
+        uint8_t magic = 0xFF;
+        if (esp_flash_read(fh, &magic, base + SECTOR_METADATA_OFFSET + offsetof(sector_metadata_t, init_magic), 1) != ESP_OK ||
+            magic != SECTOR_INIT_MAGIC) continue;
+        if (esp_flash_read(fh, b, base, sizeof(b)) != ESP_OK) continue;
+        uint32_t t0; memcpy(&t0, b, 4);
+        if (t0 == 0xFFFFFFFFu || t0 < 1600000000u) continue;
+        #define TS_OK(o) ({ uint32_t _t; memcpy(&_t, b + (o), 4); _t != 0xFFFFFFFFu && _t >= t0 && _t - t0 < 400u * 86400u; })
+        if (TS_OK(16) || TS_OK(32)) { s3++; continue; }
+        if (TS_OK(31) || TS_OK(41) || TS_OK(43)) { s4++; continue; }
+        #undef TS_OK
+        int len = 0;
+        for (int k = 0; k < (int)sizeof(b); k++) if (b[k] != 0xFF) len = k + 1;
+        if (len > 32) w4++; else if (len <= 16) w3++;
+    }
+    ESP_LOGI(TAG, "stats layout probe: strong v3 %d / v4 %d, weak v3 %d / v4 %d", s3, s4, w3, w4);
+    if (s3 || s4) return s3 > s4 ? 1 : (s4 > s3 ? 0 : -1);
+    if (w3 || w4) return w3 > w4 ? 1 : (w4 > w3 ? 0 : -1);
+    return -1;
+}
+#endif
+
 static bool flash_check_and_migrate_format(void)
 {
     uint32_t stored = 0;
@@ -1244,6 +1278,29 @@ static bool flash_check_and_migrate_format(void)
         have_marker = true;
     }
 
+#if CONFIG_RBGRID_STATS_ESPHOME_V3_MARKER
+    /* ESPHome 1.2.0 images stored v3 records under a marker of 4 (their package had the v4 layout folded out).
+     * A region this build has not stamped yet (/stats_v4ok absent) with a marker of 4 is that state: hand it to
+     * the v3 -> v4 migrator as the v3 region it is. The stamp is written first, so the migrated region (marker
+     * 4 again) and every fresh region read as v4 from then on. */
+    if (!littlefs_raw_exists(STATS_V4OK_FILE)) {
+        /* Decided by the records themselves, not by the marker alone: a standalone hub flashed to ESPHome
+         * without an erase carries real v4 history under the same marker. */
+        int v3 = (have_marker && stored == 4) ? stats_region_layout_v3() : -1;
+        if (v3 == 1) {
+            uint32_t three = 3;
+            esp_err_t we = littlefs_raw_write(STATS_FORMAT_MARKER_FILE, &three, sizeof(three));
+            rbpower_diag_printf("stats: history from ESPHome 1.2.0 (v3 records) — migrating to v4 (marker: %s)",
+                                esp_err_to_name(we));
+            stored = 3;
+        } else if (have_marker && stored == 4) {
+            rbpower_diag_printf("stats: history already in v4 records (%s) — kept as it is",
+                                v3 == 0 ? "checked" : "no record to check");
+        }
+        uint8_t one = 1;
+        (void)littlefs_raw_write(STATS_V4OK_FILE, &one, sizeof(one));
+    }
+#endif
     if (have_marker && stored == RBPOWER_RECORD_FORMAT_VERSION) {
         ESP_LOGI(TAG, "STATS record format v%d — OK (no migration)", RBPOWER_RECORD_FORMAT_VERSION);
         return true;
@@ -1358,6 +1415,14 @@ esp_err_t rbpower_flash_operations_init(void)
 
     ESP_LOGD(TAG, "✓ Flash available, proceeding with initialization...");
 
+#if RBPOWER_RECORD_FORMAT_VERSION >= 4
+    // The v3->v4 region migrator must be registered BEFORE the format check sees the
+    // breaking marker, or the engine will park the region as INCOMPATIBLE (no-migrator policy).
+    {
+        extern esp_err_t rbstats_migrate_v3_to_v4(uint32_t, void (*)(uint8_t));
+        rbstats_migrate_register(3, rbstats_migrate_v3_to_v4);
+    }
+#endif
 
     // Auto-migrate the STATS region if the on-flash record format changed. MUST run before any
     // buffer/cursor read. Non-destructive for backward-compatible upgrades (additive new record
@@ -1450,9 +1515,9 @@ esp_err_t rbpower_flash_write_record(rbpower_unit_id_t unit_id,
     // Flash availability gate — TWO distinct cases, do NOT collapse them:
     //  (1) Flash explicitly DISABLED (g_ext_flash_enabled==false): legitimate RAM-only build —
     //      silently skip + report success; the caller never expected persistence.
-    //  (2) Flash ENABLED but not actually writable (hw init failed / fs not mounted / OTP-gated):
+    //  (2) Flash ENABLED but not actually writable (fs not mounted / the adopted external chip missing):
     //      a REAL failure to persist data the caller DID expect to land. Returning ESP_OK here
-    //      silently MASKS data loss as success — observed on an un-OTP-provisioned device:
+    //      silently MASKS data loss as success — observed on a device whose medium was not writable:
     //      every HOUR write "succeeded" yet the stored history stayed empty.
     //      Surface it (warn + error) so the store layer logs FAIL instead of a false OK.
     if (!rbpower_flash_get_enabled()) {
@@ -1461,8 +1526,7 @@ esp_err_t rbpower_flash_write_record(rbpower_unit_id_t unit_id,
     if (!g_is_initialized || !rbpower_flash_is_available()) {
         // case (2): persistence was expected but flash is unavailable — never fake success.
         ESP_LOGW(TAG, "WRITE DROPPED — flash ENABLED but unavailable (init=%d available=%d): "
-                      "unit=0x%04X period=%d type=%d NOT persisted. Check flashinfo (OTP/mount); "
-                      "a device without an OTP production record needs OTP enforcement off (flashen 1 0).",
+                      "unit=0x%04X period=%d type=%d NOT persisted. Check flashinfo (media/mount).",
                  (int)g_is_initialized, (int)rbpower_flash_is_available(),
                  (unsigned)unit_id, (int)period, (int)data_type);
         return ESP_ERR_INVALID_STATE;
@@ -1780,7 +1844,7 @@ esp_err_t rbpower_flash_erase_all_slots(void)
     // BLIND-erase the entire STATS partition region by offset — NO reads, NO dependency on the
     // slot config / is_occupied (which may be empty), NO record parsing. This is the only way to
     // migrate a record-format change safely: reading old-format records with the new reader can
-    // hard-fault, so erase purely by address. OTP / config / log partitions
+    // hard-fault, so erase purely by address. Config / log partitions
     // are untouched (different regions). Region is 4K-aligned; esp_flash_erase_region walks sectors.
     uint32_t start = PARTITION_STATS_OFFSET;
     // Region size MUST match the ACTIVE media: on INTERNAL
@@ -2604,6 +2668,13 @@ esp_err_t rbpower_flash_init_buffers_from_network(void)
     }
 
     ESP_LOGD(TAG, "✓ External Flash available (initialized, filesystem mounted)");
+
+    if (rbmedia_mode() == RBMEDIA_NONE) {
+        /* The adopted statistics chip is missing: no slots to place units in (each unit would log a false
+         * "slot limit reached"). The history stays on the chip; units get their slots once it is back. */
+        ESP_LOGW(TAG, "statistics chip missing — no unit slots placed, history RAM-only");
+        return ESP_OK;
+    }
 
    // 2. Check that the home network is initialized
     extern rbpower_electrical_network_t g_home_network;

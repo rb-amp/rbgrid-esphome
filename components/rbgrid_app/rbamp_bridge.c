@@ -24,6 +24,8 @@
 
 #include "rbgrid_core.h"   /* rbgrid_nvs_open: RBgrid data in its NVS partition */
 #include "rbamp_bridge.h"
+#include "rbllm.h"   // setup events (module added / readdressed / moved, bus pins) for get_events
+#include "esp_heap_caps.h"
 #include "rbstats_v4_types.h"
 #include "rbfault.h"   /* test builds: simulated long outage */
 
@@ -368,7 +370,7 @@ typedef struct {
     uint64_t win_start_us;  ///< window start (last reset/inject)
     uint64_t last_us;       ///< last sample time, 0 = not started
 } host_acc_t;
-static host_acc_t s_hostacc[RBAMP_MAX_MODULES][RBAMP_MAX_ENTRIES];
+EXT_RAM_BSS_ATTR static host_acc_t s_hostacc[RBAMP_MAX_MODULES][RBAMP_MAX_ENTRIES];
 /* Guards s_hostacc against the poll task (host_accumulate) vs the stats/console task (collect_period
  * snapshot+reset). Short critical sections only — never held across I2C or inject. */
 static portMUX_TYPE s_hostacc_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -588,7 +590,7 @@ static void anc_from16(const rbamp_energy16_t *o, rbamp_std_energy_t *e)
 static uint8_t s_uid[RBAMP_MAX_MODULES][12];
 static bool    s_uid_ok[RBAMP_MAX_MODULES];
 #define RBAMP_GAP_MAX_S    (24u * 3600u)   ///< longest creditable reboot gap (s); a longer one is dropped
-static rbamp_std_energy_t s_tail[RBAMP_MAX_MODULES];        /* pending reboot-gap delta per module */
+EXT_RAM_BSS_ATTR static rbamp_std_energy_t s_tail[RBAMP_MAX_MODULES];        /* pending reboot-gap delta per module */
 static uint32_t           s_tail_anchor_ts[RBAMP_MAX_MODULES];
 static bool               s_tail_valid[RBAMP_MAX_MODULES];
 static bool               s_tail_arm_pending[RBAMP_MAX_MODULES];   /* boot counter read failed → arm at the first collect */
@@ -859,7 +861,7 @@ static int64_t            s_diag_tick_us[RBAMP_MAX_MODULES];
 static int64_t            s_diag_ref_us[RBAMP_MAX_MODULES];
 static double             s_diag_int_wh[RBAMP_MAX_MODULES];
 static double             s_diag_last_p[RBAMP_MAX_MODULES];      /* last polled module power, W (closes the gap to the counter read) */
-static rbamp_std_energy_t s_diag_ref[RBAMP_MAX_MODULES];
+EXT_RAM_BSS_ATTR static rbamp_std_energy_t s_diag_ref[RBAMP_MAX_MODULES];
 static bool               s_diag_ref_valid[RBAMP_MAX_MODULES];
 static uint8_t            s_diag_holes[RBAMP_MAX_MODULES];
 static int64_t            s_planned_restart_us[RBAMP_MAX_MODULES];  /* module OTA activation time: a restart seen within 180 s of it is planned */
@@ -877,7 +879,7 @@ static uint16_t s_pt_ph_err;
  * the quarter average. NAN = fewer than 10 samples. Reset after every collected quarter. */
 #define RBAMP_PMIN_WIN 10             ///< rolling-mean length (polls) for p_min / p_max
 #define PMIN_SUM RBAMP_MAX_CHANNELS   ///< ring index of the channel sum (PHASES entries); 0..6 = channels
-static float              s_pmin_ring[RBAMP_MAX_MODULES][PMIN_SUM + 1][RBAMP_PMIN_WIN];
+EXT_RAM_BSS_ATTR static float s_pmin_ring[RBAMP_MAX_MODULES][PMIN_SUM + 1][RBAMP_PMIN_WIN];
 static uint8_t            s_pmin_n[RBAMP_MAX_MODULES], s_pmin_i[RBAMP_MAX_MODULES];
 static float              s_pmin_q[RBAMP_MAX_MODULES][PMIN_SUM + 1];   /* NAN-filled at bridge start (pmin_reset) */
 static float              s_pmax_q[RBAMP_MAX_MODULES][PMIN_SUM + 1];   /* same window, maximum */
@@ -923,6 +925,39 @@ static double diag_int_to_now(uint8_t m)
     int64_t now = esp_timer_get_time();
     double extra = (s_diag_last_us[m] && s_has_vhw[m]) ? s_diag_last_p[m] * ((double)(now - s_diag_last_us[m]) / 3.6e9) : 0.0;
     return s_diag_int_wh[m] + extra;
+}
+
+/* Quarter poll integral per channel (always on, BASIC with a voltage input): the hub's own observation of the quarter.
+ * Used when the module restarted inside the quarter: its average then covers only the time since its boot, and
+ * avg x the hub's full window booked a full quarter at the post-restart power (25.11: bus-0 modules reset at load
+ * switch-on, +100 % in those quarters). Holes longer than 5 polls are not extended (counted). Guarded by s_qi_mux. */
+EXT_RAM_BSS_ATTR static double s_qi_wh[RBAMP_MAX_MODULES][RBAMP_MAX_CHANNELS];
+static int64_t      s_qi_last_us[RBAMP_MAX_MODULES];
+static uint8_t      s_qi_holes[RBAMP_MAX_MODULES];
+static portMUX_TYPE s_qi_mux = portMUX_INITIALIZER_UNLOCKED;
+static void qi_feed(uint8_t m, const rbamp_snapshot_t *s)
+{
+    if (!s_has_vhw[m] || s_line[m] != 0) return;
+    int64_t now = esp_timer_get_time();
+    taskENTER_CRITICAL(&s_qi_mux);
+    int64_t dt_us = s_qi_last_us[m] ? now - s_qi_last_us[m] : 0;
+    if (dt_us > (int64_t)s_cfg.poll_period_ms * 5000LL) { dt_us = 0; if (s_qi_holes[m] < 255) s_qi_holes[m]++; }
+    if (dt_us > 0)
+        for (uint8_t c = 0; c < RBAMP_MAX_CHANNELS && c < ch_n(s); ++c) {
+            float pc = ch_p(m, s, c);
+            if (!isnan(pc)) s_qi_wh[m][c] += (double)pc * ((double)dt_us / 3.6e9);
+        }
+    s_qi_last_us[m] = now;
+    taskEXIT_CRITICAL(&s_qi_mux);
+}
+/** Take the quarter's poll integral (channel @p ch, Wh) and the hole count; restart the window at now (all channels). */
+static void qi_take(uint8_t m, double out[RBAMP_MAX_CHANNELS], uint8_t *holes)
+{
+    taskENTER_CRITICAL(&s_qi_mux);
+    for (uint8_t c = 0; c < RBAMP_MAX_CHANNELS; ++c) { out[c] = s_qi_wh[m][c]; s_qi_wh[m][c] = 0.0; }
+    *holes = s_qi_holes[m]; s_qi_holes[m] = 0;
+    if (s_qi_last_us[m]) s_qi_last_us[m] = esp_timer_get_time();
+    taskEXIT_CRITICAL(&s_qi_mux);
 }
 
 static double diag_cnt_wh(const rbamp_std_energy_t *d)
@@ -1465,6 +1500,15 @@ static uint8_t heal_absent_modules(void)
  * verb), so the hour image on NVS holds everything measured while the hub was alive and the
  * reboot-gap tail covers only the real downtime. */
 static int64_t s_last_collect_ok_us[RBAMP_MAX_MODULES];   /* last VALID period snapshot (pre-restart flush skip) */
+/* BASIC repeated-window detector (module team 23.11): a BASIC module keeps valid=1 and
+ * the last latched window until the next latch executes, and has no window counter. A lost latch therefore reads
+ * back the PREVIOUS window with valid=1; the next latch then closes a double-length window. The repeat is
+ * recognised bit-exactly by the same module-reported latch_ms and module_window_ms. Such a read is not booked:
+ * the hub re-latches, and the master time of the discarded read is carried into the next booked window. */
+static bool     s_prev_win_ok[RBAMP_MAX_MODULES];
+static uint32_t s_prev_latch_ms[RBAMP_MAX_MODULES];
+static uint32_t s_prev_win_ms[RBAMP_MAX_MODULES];
+static uint32_t s_carry_dt_ms[RBAMP_MAX_MODULES];         /* master ms of discarded repeat reads, added to the next window */
 /** Planned-restart hook: flush the open quarter of every present module (see above). */
 static void bridge_pre_restart_flush(void)
 {
@@ -2022,6 +2066,7 @@ static void rbamp_bridge_poll_task(void *arg)
                 s_env_skip[m] = 2;
             }
             diag_poll(m, &s);                                   /* reconciliation trace */
+            qi_feed(m, &s);                                     /* quarter poll integral (module restart inside a quarter) */
             ct_limit_check(m, &s);                              /* CT nominal / clipping */
             if (s_env_skip[m]) s_env_skip[m]--;
             else pmin_feed(m, &s);                              /* 10-s rolling minimum for the period record */
@@ -2416,7 +2461,7 @@ esp_err_t rbamp_bridge_start(const rbamp_bridge_config_t *cfg)
         .flags.enable_internal_pullup = s_cfg.internal_pullup,
     };
     esp_err_t err = i2c_new_master_bus(&bus_cfg, &s_bus);
-    if (err != ESP_OK) { ESP_LOGE(TAG, "i2c_new_master_bus failed: %s", esp_err_to_name(err)); return err; }
+    if (err != ESP_OK) { ESP_LOGE(TAG, "i2c_new_master_bus failed: %s", esp_err_to_name(err)); rbpower_diag_printf("FAIL I2C bus 0 SDA%d/SCL%d: %s", s_cfg.sda_gpio, s_cfg.scl_gpio, esp_err_to_name(err)); return err; }
     if (s_cfg.bus1_sda_p1 && s_cfg.bus1_scl_p1) {   /* bus 1 on the other controller; a failure leaves its modules absent */
         const i2c_master_bus_config_t b1 = {
             .i2c_port = s_cfg.i2c_port == 1 ? 0 : 1, .sda_io_num = s_cfg.bus1_sda_p1 - 1, .scl_io_num = s_cfg.bus1_scl_p1 - 1,
@@ -2477,9 +2522,16 @@ esp_err_t rbamp_bridge_start(const rbamp_bridge_config_t *cfg)
 #define CONFIG_RBGRID_POLL_TASK_PRIORITY 1
 #endif
     /* priority: 1 above idle standalone; a host with its own loop on core 1 (ESPHome) sets it higher */
-    if (xTaskCreatePinnedToCore(rbamp_bridge_poll_task, "rbamp_poll", 8192, NULL,
-                                tskIDLE_PRIORITY + CONFIG_RBGRID_POLL_TASK_PRIORITY, &s_task, rbamp_poll_core) != pdPASS) {
+    /* The internal heap can be short for a moment in the boot window (Wi-Fi start): retry for up to 3 s */
+    BaseType_t tc = pdFAIL;
+    for (int attempt = 0; attempt < 10 && tc != pdPASS; ++attempt) {
+        if (attempt) vTaskDelay(pdMS_TO_TICKS(300));
+        tc = xTaskCreatePinnedToCore(rbamp_bridge_poll_task, "rbamp_poll", 8192, NULL,
+                                     tskIDLE_PRIORITY + CONFIG_RBGRID_POLL_TASK_PRIORITY, &s_task, rbamp_poll_core);
+    }
+    if (tc != pdPASS) {
         ESP_LOGE(TAG, "failed to create poll task");
+        rbpower_diag_printf("FAIL rbAmp poll task not created (internal free %u largest %u) — I2C buses closed", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         s_running = false; err = ESP_ERR_NO_MEM; goto fail_dev;
     }
     {   /* bus stall supervisor on the other core (best effort: without it the hub just doesn't report a stall) */
@@ -2766,6 +2818,10 @@ void rbamp_bridge_bind_unit(const rbpower_unit_definition_t *def)
     }
     if (changed) {
         esp_err_t se = save_cfg();
+        /* register the new point's energy provenance now (as rebind and module-add do): without it the unit reads
+         * as native until the next reboot, its empty native quarter closes each hour at hh:00:00, and the module's
+         * boundary quarter slides into the NEXT hour ("quarter … arrived after its hour was closed") */
+        publish_presence();
         ESP_LOGW(TAG, "bind unit 0x%04X (mod %u ch %u) → fleet entry set, /rbamp.json: %s",
                  (unsigned)def->unit_id, module, ch, esp_err_to_name(se));
     } else {
@@ -2967,6 +3023,36 @@ int rbamp_bridge_module_counts(int *online)
     return n;
 }
 
+void rbamp_bridge_led_counts(int *configured, int *online, int *missing, bool *ota)
+{
+    int on = 0, miss = 0, n = s_cfg.module_count;
+    bool busy = false;
+    for (int m = 0; m < n && m < RBAMP_MAX_MODULES; ++m) {
+        const bool up = s_dev[m] != NULL && s_poll_fail_n[m] < 3 &&
+                        !(s_poll_pause_until_us[m] && esp_timer_get_time() < s_poll_pause_until_us[m]);
+        if (up) { on++; } else {
+            int metering = 0;   /* placeholders (absent, no metering point) are not "missing" */
+            for (uint8_t e = 0; e < s_cfg.modules[m].entry_count && e < RBAMP_MAX_ENTRIES; ++e)
+                if (s_cfg.modules[m].entries[e].unit_id && s_cfg.modules[m].entries[e].source != RBAMP_ENTRY_VOLTAGE) metering++;
+            if (metering) miss++;
+        }
+        if (rbamp_bridge_module_ota_busy((uint8_t)m)) busy = true;
+    }
+    if (configured) *configured = n;
+    if (online) *online = on;
+    if (missing) *missing = miss;
+    if (ota) *ota = busy;
+}
+
+bool rbamp_bridge_gpio_in_use(int g)
+{
+    for (int b = 0; b < RBAMP_MAX_BUSES; ++b) if (g == bus_pin((uint8_t)b, false) || g == bus_pin((uint8_t)b, true)) return true;
+    if (s_cfg.drdy_gpio_p1 && g == (int)s_cfg.drdy_gpio_p1 - 1) return true;
+    for (uint8_t m = 0; m < s_cfg.module_count && m < RBAMP_MAX_MODULES; ++m)
+        if (s_cfg.modules[m].drdy_p1 && g == (int)s_cfg.modules[m].drdy_p1 - 1) return true;
+    return false;
+}
+
 bool rbamp_bridge_module_status(uint8_t m, uint8_t *addr, bool *has_vhw, uint8_t *energy_mode)
 {
     if (m >= RBAMP_MAX_MODULES || s_dev[m] == NULL) return false;
@@ -3165,14 +3251,41 @@ esp_err_t rbamp_bridge_collect_period(uint8_t module, rbpower_stat_period_type_t
     rbamp_period_snapshot_t snap = {0};
     esp_err_t err = ESP_ERR_INVALID_RESPONSE;
     bool skip_latch = false;
+    bool basic_chk = !virt_is(module) && s_line[module] == 0;
+    int repeats = 0;
     for (int attempt = 0; attempt < 4; ++attempt) {
         bus_take();
         err = br_period_snapshot(module, &snap,
                                          skip_latch ? 0 : 50, skip_latch);
         bus_give();
+        if (err == ESP_OK && snap.valid && basic_chk && s_prev_win_ok[module] && !snap.module_restarted &&
+            snap.latch_ms == s_prev_latch_ms[module] && snap.module_window_ms == s_prev_win_ms[module]) {
+            /* the previous window again: the latch did not execute. Not booked; its master time is carried on,
+             * and the retry LATCHES again (a skip_latch read would return the same old window). */
+            s_carry_dt_ms[module] += snap.master_dt_ms;
+            repeats++;
+            rbpower_diag_printf("FAIL QTR m%u repeated window (latch_ms=%lu win=%lums) — latch not executed, re-latching (carry %lums)",
+                                module, (unsigned long)snap.latch_ms, (unsigned long)snap.module_window_ms,
+                                (unsigned long)s_carry_dt_ms[module]);
+            snap.valid = false;
+            skip_latch = false;
+            vTaskDelay(pdMS_TO_TICKS(120 + 60 * attempt));
+            continue;
+        }
         if (err == ESP_OK && snap.valid) break;
-        skip_latch = true;                       /* keep the window; just wait for VALID */
+        skip_latch = (repeats == 0);             /* keep the window; just wait for VALID (after a repeat: latch again) */
         vTaskDelay(pdMS_TO_TICKS(60 + 60 * attempt));
+    }
+    if (err == ESP_OK && snap.valid && basic_chk) {
+        s_prev_win_ok[module] = true;
+        s_prev_latch_ms[module] = snap.latch_ms;
+        s_prev_win_ms[module] = snap.module_window_ms;
+        if (s_carry_dt_ms[module]) {             /* the booked window covers the discarded read(s) too */
+            rbpower_diag_printf("QTR m%u window after repeat: master %lums + carried %lums", module,
+                                (unsigned long)snap.master_dt_ms, (unsigned long)s_carry_dt_ms[module]);
+            snap.master_dt_ms += s_carry_dt_ms[module];
+            s_carry_dt_ms[module] = 0;
+        }
     }
     /* UI5/UI7: avg_p of ch3+ from the same latch (the module latches every channel atomically) */
     float hi_avg_p[RBAMP_MAX_CHANNELS];
@@ -3196,6 +3309,12 @@ esp_err_t rbamp_bridge_collect_period(uint8_t module, rbpower_stat_period_type_t
         return err != ESP_OK ? err : ESP_ERR_INVALID_RESPONSE;
     }
     s_last_collect_ok_us[module] = esp_timer_get_time();
+    double qi[RBAMP_MAX_CHANNELS]; uint8_t qi_holes = 0;
+    qi_take(module, qi, &qi_holes);
+    /* the module restarted inside this quarter: its average covers only module_window_ms (since its boot), not the
+     * hub's master window. Not a resume (there master_dt == module_window by design). */
+    const bool mid_restart = s_line[module] == 0 && !virt_is(module) && snap.window_from_boot && snap.module_window_ms &&
+                             snap.module_window_ms + 5000u < snap.master_dt_ms;
     rbpower_stats_stage("collect: inject");
     /* BASIC resume window: rbamp-esp-idf 1.7.2-rc5 infers the commit period (100 ms on firmware >= v1.2, 200 before)
      * per snapshot — no hub-side ×100/×200 correction is needed. */
@@ -3361,6 +3480,23 @@ esp_err_t rbamp_bridge_collect_period(uint8_t module, rbpower_stat_period_type_t
         float max_p = (ch == 0 && !isnan(snap.max_p)) ? snap.max_p * cg : avg_p;
         float wh    = avg_p * dt_h;                            /* Wh over the actual window */
         uint32_t dt_ms = snap.master_dt_ms;
+        if (mid_restart) {
+            /* module part = its average over its own window; the time before its restart is the hub's poll integral.
+             * The poll integral observed the whole quarter, so it is booked when it is complete (no holes); otherwise
+             * only the module part (the time before the restart is then not measured). */
+            float wmod = avg_p * ((float)snap.module_window_ms / 3600000.0f);
+            double qint = 0.0;
+            if (en->source == RBAMP_ENTRY_PHASES) { for (uint8_t c = 0; c < 3 && c < s_nc[module]; ++c) qint += qi[c]; }
+            else if (ch < RBAMP_MAX_CHANNELS) qint = qi[ch];
+            qint *= cg;
+            const bool use_int = qi_holes == 0 && s_has_vhw[module] && fabs(qint) >= fabsf(wmod) * 0.9;
+            wh = use_int ? (float)qint : wmod;
+            avg_p = wh / dt_h;
+            if (fabsf(avg_p) > fabsf(max_p)) max_p = avg_p;
+            rbpower_diag_printf("m%u ch%u module restarted inside the quarter (window %lus of %lus): module %.3fWh, hub polls %.3fWh -> %.3fWh booked (%s)",
+                                module, ch, (unsigned long)(snap.module_window_ms / 1000u), (unsigned long)(snap.master_dt_ms / 1000u),
+                                (double)wmod, qint, (double)wh, use_int ? "hub polls" : qi_holes ? "poll holes: module part only" : "module part");
+        }
         if (tail_gap_s && e < RBAMP_MAX_ENTRIES && tail_wh[e] != 0.0) {   /* fold the reboot gap in */
             wh    = tail_spans_quarter ? (float)tail_wh[e] : wh + (float)tail_wh[e];   /* a deferred tail replaces the quarter */
             /* Coverage: only the part of the gap inside the CURRENT hour is this hour's covered time.
@@ -3477,14 +3613,15 @@ int rbamp_bridge_virt_cmd(int argc, char **argv, char *out, size_t cap)
 /* ── I2C fleet management (modules on one or two buses; bus/pins/address chosen in the web app; available in the
  * code, not part of the v1.1.0 release feature set). Board profile: the ESP32 GPIO matrix routes an I2C controller
  * to any GPIO that can drive open-drain, so the choice is "what is free on THIS board". WROVER RBgrid: flash 6-11,
- * PSRAM 16/17, ext NOR 12-15 (12 = VDD_SDIO strap), straps 0/2/5, UART0 1/3, 34-39 input-only, DRDY (from the
+ * PSRAM 16/17, straps 0/2/5/12 (12 = VDD_SDIO; the external statistics chip is an S3 option, so 13-15 are free), UART0 1/3, 34-39 input-only, DRDY (from the
  * config, e.g. GPIO33). ── */
 #if CONFIG_IDF_TARGET_ESP32S3
 /* ESP32-S3 module N16R8 (16 MB quad flash + 8 MB octal PSRAM, DevKitC-1 board): flash 26-32, octal PSRAM 33-37,
  * USB 19/20, UART0 43/44, straps 0/3/45/46, ext NOR 12-15, RGB LED 38 (DevKitC-1 v1.1) / 48 (v1.0). Default bus 8/9. */
-static const uint8_t BUS_PINS_OK[] = { 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 21, 39, 40, 41, 42, 47 };
+static const uint8_t BUS_PINS_OK[] = { 1, 2, 6, 7, 8, 9, 10, 11, 16, 17, 18, 21, 39, 40, 41, 42, 47 };   /* 4, 5: status LEDs */
 static const struct { uint8_t gpio; const char *use; } PIN_RSV[] = {
     { 0, "boot strap" }, { 3, "boot strap" },
+    { 4, "green status LED" }, { 5, "red status LED" },
     { 12, "external flash MISO" }, { 13, "external flash MOSI" }, { 14, "external flash CLK" }, { 15, "external flash CS" },
     { 19, "USB D-" }, { 20, "USB D+" },
     { 26, "SPI flash" }, { 27, "SPI flash" }, { 28, "SPI flash" }, { 29, "SPI flash" }, { 30, "SPI flash" },
@@ -3495,12 +3632,11 @@ static const struct { uint8_t gpio; const char *use; } PIN_RSV[] = {
 };
 #define RB_GPIO_MAX 48
 #else
-static const uint8_t BUS_PINS_OK[] = { 4, 18, 19, 21, 22, 23, 25, 26, 27, 32 };
+static const uint8_t BUS_PINS_OK[] = { 4, 13, 14, 15, 18, 19, 21, 22, 23, 25, 26, 27, 32 };
 static const struct { uint8_t gpio; const char *use; } PIN_RSV[] = {
     { 0, "boot strap" }, { 1, "UART0 TX (console)" }, { 2, "boot strap" }, { 3, "UART0 RX (console)" }, { 5, "boot strap" },
     { 6, "SPI flash" }, { 7, "SPI flash" }, { 8, "SPI flash" }, { 9, "SPI flash" }, { 10, "SPI flash" }, { 11, "SPI flash" },
-    { 12, "external flash MISO (VDD_SDIO strap)" }, { 13, "external flash MOSI" }, { 14, "external flash CLK" },
-    { 15, "external flash CS" }, { 16, "PSRAM" }, { 17, "PSRAM" },
+    { 12, "boot strap (VDD_SDIO)" }, { 16, "PSRAM" }, { 17, "PSRAM" },
     { 34, "input only" }, { 35, "input only" }, { 36, "input only" },
     { 37, "input only" }, { 38, "input only" }, { 39, "input only" },
 };
@@ -3752,6 +3888,7 @@ esp_err_t rbamp_bridge_i2c_add(uint8_t b, uint8_t addr, int *m_out, char *why, s
     bool up = probe_module(m);
     classify_energy_modes(); publish_presence();
     rbpower_diag_printf("m%u added: bus %u 0x%02X (%s), /rbamp.json: %s", m, b, addr, up ? "joined" : "not joined yet", esp_err_to_name(se));
+    { char ei[40]; snprintf(ei, sizeof(ei), "module %u added on bus %u at 0x%02X", m, b, addr); rbllm_setup_event(ei); }
     if (m_out) *m_out = m;
     return se;
 }
@@ -3800,6 +3937,7 @@ esp_err_t rbamp_bridge_i2c_set_addr(uint8_t m, uint8_t addr, char *why, size_t w
     drdy_attach(m);
     provision_module(m, &s_cfg.modules[m]);
     rbpower_diag_printf("m%u address 0x%02X -> 0x%02X on bus %u (UID kept), /rbamp.json: %s", m, old, addr, b, esp_err_to_name(se));
+    { char ei[40]; snprintf(ei, sizeof(ei), "module %u address 0x%02X->0x%02X bus %u", m, old, addr, b); rbllm_setup_event(ei); }
     rbpower_hw_rev_bump();
     return se;
 }
@@ -3825,6 +3963,7 @@ esp_err_t rbamp_bridge_i2c_set_bus(uint8_t m, uint8_t b, char *why, size_t wn)
     classify_energy_modes(); publish_presence();
     rbpower_diag_printf("m%u moved to bus %u at 0x%02X (%s), /rbamp.json: %s", m, b, s_cfg.modules[m].addr,
                         up ? "joined" : "not answering there yet — healer re-probes", esp_err_to_name(se));
+    { char ei[40]; snprintf(ei, sizeof(ei), "module %u moved to bus %u", m, b); rbllm_setup_event(ei); }
     return se;
 }
 
@@ -3848,6 +3987,7 @@ esp_err_t rbamp_bridge_i2c_set_pins(uint8_t b, int sda, int scl, char *why, size
     esp_err_t se = save_cfg();
     if (se == ESP_OK) s_i2c_reboot_pending = true;
     rbpower_diag_printf("I2C bus %u pins -> SDA%d/SCL%d (applies after restart), /rbamp.json: %s", b, sda, scl, esp_err_to_name(se));
+    if (se == ESP_OK) { char ei[48]; if (sda < 0) snprintf(ei, sizeof(ei), "bus %u off (after restart)", (unsigned)b); else snprintf(ei, sizeof(ei), "bus %u pins SDA%d SCL%d", (unsigned)b, sda & 0xFF, scl & 0xFF); rbllm_setup_event(ei); }
     return se;
 }
 

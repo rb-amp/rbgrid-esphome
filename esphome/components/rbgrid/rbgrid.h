@@ -10,14 +10,25 @@
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
+#ifdef USE_OTA_STATE_LISTENER
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 namespace esphome {
 namespace rbgrid {
 
 /// RBgrid metering core hosted by ESPHome: starts the core, publishes the system figures, the tariff and the point
 /// slots every 3 s, and runs RBgrid commands for the `rbgrid_cmd` API action.
-class RBgridComponent : public Component {
+class RBgridComponent : public Component
+#ifdef USE_OTA_STATE_LISTENER
+    , public ota::OTAGlobalStateListener
+#endif
+{
  public:
+#ifdef USE_OTA_STATE_LISTENER
+  /// The hub's own update writes the app slot where a node image waits: a node transfer still reading it stops.
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *comp) override;
+#endif
   void setup() override;
   void loop() override;
   void on_shutdown() override;
@@ -43,6 +54,8 @@ class RBgridComponent : public Component {
   void set_provider_price_sensor(sensor::Sensor *s) { provider_price_ = s; }
   void set_config_version_sensor(text_sensor::TextSensor *s) { config_version_ = s; }
   void set_time_valid_sensor(binary_sensor::BinarySensor *s) { time_valid_ = s; }
+  void set_module_missing_sensor(binary_sensor::BinarySensor *s) { module_missing_ = s; }
+  void set_node_offline_sensor(binary_sensor::BinarySensor *s) { node_offline_ = s; }
   void set_tariff_placeholder_sensor(binary_sensor::BinarySensor *s) { tariff_placeholder_ = s; }
   void set_external_price_sensor(binary_sensor::BinarySensor *s) { external_price_ = s; }
   void set_modules_total_sensor(sensor::Sensor *s) { modules_total_ = s; }
@@ -125,6 +138,8 @@ class RBgridComponent : public Component {
   sensor::Sensor *provider_price_{nullptr};
   text_sensor::TextSensor *config_version_{nullptr};
   binary_sensor::BinarySensor *time_valid_{nullptr};
+  binary_sensor::BinarySensor *module_missing_{nullptr};
+  binary_sensor::BinarySensor *node_offline_{nullptr};
   binary_sensor::BinarySensor *tariff_placeholder_{nullptr};
   binary_sensor::BinarySensor *external_price_{nullptr};
   std::string currency_{"EUR"};
