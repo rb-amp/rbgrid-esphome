@@ -1192,7 +1192,7 @@ extern "C"
      * @param[in] unit_id Unit ID (e.g. 0x0004).
      * @param[in] period  Data period (HOUR, DAY, WEEK, MONTH, YEAR).
      * @param[in] type    Data type (ELECTRICAL, ENERGY, ECONOMICS, QUALITY, DIRECTION).
-     * @param[in] offset  Offset from the oldest record (0 = oldest).
+     * @param[in] offset  Offset from the newest record (0 = newest).
      * @param[in] limit   Number of records to read (1..720).
      * @return Heap-allocated JSON string, or NULL on error (invalid limit, unknown unit/buffer,
      *         allocation failure). The caller frees it with free().

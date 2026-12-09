@@ -6,8 +6,9 @@ The RBgrid core (components/rbpower + components/rbgrid_app of the RBgrid tree) 
 components with every RBgrid interface compiled out: ESPHome owns Wi-Fi, the API, OTA and logging.
 
 Points are published through a fixed grid of slots declared once (`point_slots: N`): a new point takes the
-first free slot, a deleted one frees it, and the map survives restarts. Adding a module, a point or a node never
-needs a YAML change or a rebuild.
+first slot that never held a point; a point keeps its slot while it exists, switched off included; a deleted
+point's slot waits for the user (`set ha_slot`), so an entity never moves to another circuit by itself. The map
+survives restarts. Adding a module, a point or a node never needs a YAML change or a rebuild.
 """
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 import esphome.final_validate as fv
 from esphome.components import binary_sensor, esp32, ota, sensor, text_sensor
+from esphome.components import time as time_
 from esphome.core import HexInt
 from esphome.const import (
     CONF_DISABLED_BY_DEFAULT,
@@ -58,6 +60,7 @@ CONF_SLOT_COST = "slot_cost"
 CONF_COST = "cost"
 CONF_DEVICE_ID = "device_id"
 CONF_CURRENCY = "currency"
+CONF_HOMEASSISTANT_TIME_ID = "homeassistant_time_id"   # HA clock: a hub still on UTC takes HA's zone once
 CONF_ENERGY_DAY_IN = "energy_day_in"
 CONF_ENERGY_DAY_OUT = "energy_day_out"
 CONF_COST_TOTAL = "cost_total"
@@ -254,6 +257,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_MODULE_MISSING): binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_PROBLEM),
             cv.Optional(CONF_NODE_OFFLINE): binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_PROBLEM),
             cv.Optional(CONF_EVENTS, default=True): cv.boolean,
+            cv.Optional(CONF_HOMEASSISTANT_TIME_ID): cv.use_id(time_.RealTimeClock),
             cv.Optional(CONF_CONFIG_VERSION): text_sensor.text_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
             cv.Optional(CONF_TIME_VALID): binary_sensor.binary_sensor_schema(entity_category=ENTITY_CATEGORY_DIAGNOSTIC),
             cv.Optional(CONF_TARIFF_PLACEHOLDER): binary_sensor.binary_sensor_schema(
@@ -334,6 +338,9 @@ async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_currency(config[CONF_CURRENCY]))
+    if CONF_HOMEASSISTANT_TIME_ID in config:
+        cg.add_define("RBGRID_HA_TZ")
+        cg.add(var.set_ha_time(await cg.get_variable(config[CONF_HOMEASSISTANT_TIME_ID])))
     if config[CONF_EVENTS]:
         cg.add_define("USE_API_HOMEASSISTANT_SERVICES")   # send_homeassistant_action (events to HA)
         cg.add(var.set_events(True))

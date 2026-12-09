@@ -10,7 +10,7 @@ the hub, as in the standalone RBgrid firmware:
 
 Home Assistant is the interface.
 
-**Status:** 1.3.1. Repository: https://github.com/rb-amp/rbgrid-esphome. Licence: MIT,
+**Status:** 1.3.2. Repository: https://github.com/rb-amp/rbgrid-esphome. Licence: MIT,
 © Zhuhai RobotDyn Technology Co., Ltd. Home Assistant integration: https://github.com/rb-amp/rbgrid-ha.
 
 ## How it differs from the standalone firmware
@@ -47,8 +47,8 @@ the bench tools.
 
 1. **Flash from the browser.** ESPHome or a compiler is not needed. Download the factory image for your chip from the
    [latest release](https://github.com/rb-amp/rbgrid-esphome/releases/latest):
-   - `rbgrid-esphome-esp32-v1.3.1.factory.bin` for an ESP32-WROVER;
-   - `rbgrid-esphome-esp32s3-v1.3.1.factory.bin` for an ESP32-S3 N16R8.
+   - `rbgrid-esphome-esp32-v1.3.2.factory.bin` for an ESP32-WROVER;
+   - `rbgrid-esphome-esp32s3-v1.3.2.factory.bin` for an ESP32-S3 N16R8.
 
    Open <https://web.esphome.io> in Chrome or Edge, connect the hub over USB, press **Connect**, then **Install** and
    pick the file. The release also carries `manifest.json` (for an ESP Web Tools install button) and `SHA256SUMS`.
@@ -61,7 +61,8 @@ the bench tools.
    has no API encryption key). Then install **RBgrid** via HACS: custom repository
    `https://github.com/rb-amp/rbgrid-ha` (category Integration), then Settings → Devices & services → Add integration →
    RBgrid. A hub on this component is also found automatically. Issues: https://github.com/rb-amp/rbgrid-ha/issues.
-   In the integration's RBgrid panel, set the hub's time zone (a fresh hub runs on UTC) and the currency. Its own README covers the wizard,
+   The hub takes Home Assistant's time zone by itself on the first connection, while its own zone is still the default UTC;
+   check it, and the currency, in the integration's RBgrid panel. Its own README covers the wizard,
    the Energy dashboard and prices from HA.
 4. **Updates** come over the air. In Home Assistant, the hub's **Firmware** entity shows the installed and the latest
    release; press **Install** (the hub checks for a new release every 6 hours). Without HA: upload the release's
@@ -83,7 +84,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/rb-amp/rbgrid-esphome
-      ref: v1.3.1
+      ref: v1.3.2
       path: esphome/components
     components: [rbgrid]
 ```
@@ -105,7 +106,7 @@ esphome:
   name: rbgrid-hub            # any name; the HA action becomes esphome.<name>_rbgrid_cmd
   project:
     name: rbgrid.hub          # must start with "rbgrid": the HA integration discovers hubs by it
-    version: 1.3.1
+    version: 1.3.2
 esp32:
   flash_size: 16MB
   framework:
@@ -131,15 +132,20 @@ ota:
   - platform: esphome
 time:
   - platform: sntp            # the system clock; RBgrid's tariff days use its own time zone (rbgrid_cmd "time")
+    timezone: UTC0
+  - platform: homeassistant   # optional: a hub still on UTC takes HA's time zone once (homeassistant_time_id below)
+    id: ha_time
+    timezone: UTC0
 external_components:          # the component, as under "Your own build"
   - source:
       type: git
       url: https://github.com/rb-amp/rbgrid-esphome
-      ref: v1.3.1
+      ref: v1.3.2
       path: esphome/components
     components: [rbgrid]
 rbgrid:
   id: rb                      # the id the action above calls
+  homeassistant_time_id: ha_time
 ```
 
 The complete working configuration is `rbgrid-hub-esp32s3.yaml` (or `rbgrid-hub-esp32.yaml`) in this folder: start from it.
@@ -228,8 +234,8 @@ page → switch to ESPHome, with the `.ota.bin` for its chip (`esp32s3` on every
   a minute before restarting it again.
 - A stats-format migration, when an update carries one, waits until the new image is confirmed.
 - **From 1.2.0: one USB install.** 1.3.1 changed the flash layout to the standalone hub's, so a hub on 1.2.0 can't
-  take 1.3.1 over the air (the new image finds no partition table and the hub returns to 1.2.0 by itself). Flash the
-  1.3.1 factory image over USB once, **without erasing**: history, points and settings stay, and the hub copies
+  take 1.3.1 or later over the air (the new image finds no partition table and the hub returns to 1.2.0 by itself).
+  Flash the current factory image over USB once, **without erasing**: history, points and settings stay, and the hub copies
   RBgrid's data from the 1.2.0 NVS on its first start. Set Wi-Fi again (Improv or the access point). Updates after
   that come over the air as before.
 

@@ -4228,6 +4228,8 @@ static cJSON *i2c_fail(rbllm_cx_t *cx, cJSON *rep, int st)
     else if (strstr(msg, "not present")) code = "module_not_found";
     else if (strstr(msg, "not confirmed by UID") || strstr(msg, "may still answer")) code = "module_silent";
     else if (strstr(msg, "out of 0x08")) code = "address_out_of_range";
+    if (strstr(msg, "still has points")) return fail(cx, "conflict", msg, "Delete the module's points first (list_module_inputs shows them; delete_point), then remove the module.");
+    if (strstr(msg, "only the last module") || strstr(msg, "default module and stays")) return fail(cx, "conflict", msg, NULL);
     if (strstr(msg, "is not running") || !strcmp(msg, "ESP_ERR_INVALID_STATE"))
         return fail(cx, "conflict", "I2C bus 1 is not running: it has no pins yet, so nothing on it can be scanned, added or read",
                     "Ask which GPIO pins the bus-1 connector uses (SDA, SCL), call set_bus_pins, then restart_hub after the user agrees, then scan_modules {bus: 1}.");
@@ -4340,16 +4342,50 @@ static cJSON *t_add_module(const cJSON *a, rbllm_cx_t *cx)
 }
 static cJSON *t_set_module_address(const cJSON *a, rbllm_cx_t *cx)
 {
-    int m = cJSON_GetObjectItem(a, "module")->valueint, ad = parse_addr(cJSON_GetObjectItem(a, "address"));
+    const cJSON *jm = cJSON_GetObjectItem(a, "module"), *jf = cJSON_GetObjectItem(a, "from");
+    int ad = parse_addr(cJSON_GetObjectItem(a, "address"));
     if (ad < 0x08 || ad > 0x77) return fail(cx, "invalid_args", "address: 0x08..0x77, e.g. \"0x51\"", NULL);
+    if (cJSON_IsNumber(jm) == (jf != NULL)) return fail(cx, "invalid_args", "give either module (an added module) or bus + from (a module not added)", NULL);
     int st = 0;
-    cJSON *rep = i2c_do("address", -1, m, ad, &st);
+    cJSON *rep = NULL;
+    if (jf) {   /* a module that answers on the bus but is not added (scan_modules: added=false) */
+        int fr = parse_addr(jf);
+        const cJSON *jb = cJSON_GetObjectItem(a, "bus");
+        if (fr < 0x08 || fr > 0x77) return fail(cx, "invalid_args", "from: 0x08..0x77, e.g. \"0x50\"", NULL);
+        if (!s_i2c_action) return fail(cx, "internal", "I2C is not available", NULL);
+        cJSON *q = cJSON_CreateObject();
+        cJSON_AddStringToObject(q, "op", "address");
+        cJSON_AddNumberToObject(q, "bus", cJSON_IsNumber(jb) ? jb->valueint : 0);
+        cJSON_AddNumberToObject(q, "from", fr);
+        cJSON_AddNumberToObject(q, "to", ad);
+        st = 500;
+        char *out = s_i2c_action(q, &st);
+        cJSON_Delete(q);
+        rep = out ? cJSON_Parse(out) : NULL;
+        free(out);
+    } else {
+        rep = i2c_do("address", -1, jm->valueint, ad, &st);
+    }
     if (st != 200 || !rep) return i2c_fail(cx, rep, st);
     cJSON *r = cJSON_CreateObject();
     cJSON_AddBoolToObject(r, "moved", true);
     modules_view(r, rep);
     cJSON_Delete(rep);
     note(cx, "The address is stored in the module and checked by its unique ID. The next module can be connected now.");
+    cx->as_of = now_s();
+    return r;
+}
+static cJSON *t_remove_module(const cJSON *a, rbllm_cx_t *cx)
+{
+    int m = cJSON_GetObjectItem(a, "module")->valueint;
+    int st = 0;
+    cJSON *rep = i2c_do("remove", -1, m, -1, &st);
+    if (st != 200 || !rep) return i2c_fail(cx, rep, st);
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddBoolToObject(r, "removed", true);
+    modules_view(r, rep);
+    cJSON_Delete(rep);
+    note(cx, "The module is out of the hub's configuration. If it is still wired, scan_modules lists it as not added.");
     cx->as_of = now_s();
     return r;
 }
@@ -5130,10 +5166,18 @@ static const rbllm_tool_t TOOLS[] = {
       t_add_module },
     { "set_module_address", RBLLM_SCOPE_CONFIG,
       "When to call: right after adding a module that sits at 0x50, or to resolve an address clash. What it does: writes a new I2C "
-      "address into the module (stored in the module, checked by its unique ID). The address must be free on that bus.",
-      "{\"type\":\"object\",\"properties\":{\"module\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7},\"address\":{\"type\":\"string\",\"description\":\"hex 0x08..0x77, e.g. 0x51\"}},\"required\":[\"module\",\"address\"],\"additionalProperties\":false}",
+      "address into the module (stored in the module, checked by its unique ID). The address must be free on that bus. For a module "
+      "that answers but is not added (scan_modules: added=false) give bus + from instead of module; moving one to 0x50 lets the hub's "
+      "default module 0 take it at once.",
+      "{\"type\":\"object\",\"properties\":{\"module\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":7},\"bus\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1},\"from\":{\"type\":\"string\",\"description\":\"a not-added module's current address, hex\"},\"address\":{\"type\":\"string\",\"description\":\"hex 0x08..0x77, e.g. 0x51\"}},\"required\":[\"address\"],\"additionalProperties\":false}",
       "{\"type\":\"object\",\"properties\":{\"moved\":{\"type\":\"boolean\"},\"modules\":{\"type\":\"array\"}}}",
       t_set_module_address },
+    { "remove_module", RBLLM_SCOPE_CONFIG,
+      "When to call: a module was taken off the bus for good. What it does: takes it out of the hub's configuration, so it no longer "
+      "counts as missing. Only the last-numbered module and not module 0; delete its points first (points hold their module by number).",
+      "{\"type\":\"object\",\"properties\":{\"module\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7}},\"required\":[\"module\"],\"additionalProperties\":false}",
+      "{\"type\":\"object\",\"properties\":{\"removed\":{\"type\":\"boolean\"},\"modules\":{\"type\":\"array\"}}}",
+      t_remove_module },
     { "list_module_inputs", RBLLM_SCOPE_READ,
       "When to call: after add_module, and before create_point or a clamp-model change. What it returns: per module its series, model, "
       "bus and address, the clamp kind (selectable = the user picks the clamp model; fixed = calibrated with the module, nothing to pick) "
@@ -5370,7 +5414,8 @@ char *rbllm_manifest_json(void)
         bool ds = fm || !strcmp(TOOLS[i].name, "add_module") || !strcmp(TOOLS[i].name, "set_module_address") ||
                   !strcmp(TOOLS[i].name, "set_bus_pins") || !strcmp(TOOLS[i].name, "restart_hub") || !strcmp(TOOLS[i].name, "delete_point") ||
                   !strcmp(TOOLS[i].name, "set_module_bus") || !strcmp(TOOLS[i].name, "node_action") ||
-                  !strcmp(TOOLS[i].name, "set_clock") || !strcmp(TOOLS[i].name, "set_module_drdy") || !strcmp(TOOLS[i].name, "set_point_slug");
+                  !strcmp(TOOLS[i].name, "set_clock") || !strcmp(TOOLS[i].name, "set_module_drdy") || !strcmp(TOOLS[i].name, "set_point_slug") ||
+                  !strcmp(TOOLS[i].name, "remove_module");
         bool ro = !fm && (TOOLS[i].scope == RBLLM_SCOPE_READ || !strncmp(TOOLS[i].name, "get_", 4) || !strcmp(TOOLS[i].name, "propose_config") ||
                   !strcmp(TOOLS[i].name, "list_config_versions"));   /* config scope but no change */
         cJSON_AddBoolToObject(an, "readOnlyHint", ro);

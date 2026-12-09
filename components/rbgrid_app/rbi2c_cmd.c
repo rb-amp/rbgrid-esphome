@@ -96,7 +96,15 @@ char *rbi2c_action(const cJSON *req, int *status)
                                                      : rbamp_bridge_i2c_add((uint8_t)bb, (uint8_t)a, &nm, why, sizeof(why));
     } else if (!strcmp(op, "address")) {
         int m = num(req, "module", -1), a = num(req, "addr", -1);
-        e = (m < 0 || a < 0 || a > 0x7F) ? ESP_ERR_INVALID_ARG : rbamp_bridge_i2c_set_addr((uint8_t)m, (uint8_t)a, why, sizeof(why));
+        int fr = num(req, "from", -1), to = num(req, "to", -1), bb = num(req, "bus", 0);
+        if (m < 0 && fr >= 0)   /* a module not added to the hub: {"bus","from","to"} */
+            e = (bb < 0 || bb > 1 || fr > 0x7F || to < 0 || to > 0x7F) ? ESP_ERR_INVALID_ARG
+                                                                     : rbamp_bridge_i2c_set_raw_addr((uint8_t)bb, (uint8_t)fr, (uint8_t)to, why, sizeof(why));
+        else
+            e = (m < 0 || a < 0 || a > 0x7F) ? ESP_ERR_INVALID_ARG : rbamp_bridge_i2c_set_addr((uint8_t)m, (uint8_t)a, why, sizeof(why));
+    } else if (!strcmp(op, "remove")) {
+        int m = num(req, "module", -1);
+        e = m < 0 ? ESP_ERR_INVALID_ARG : rbamp_bridge_i2c_remove((uint8_t)m, why, sizeof(why));
     } else if (!strcmp(op, "bus")) {
         int m = num(req, "module", -1), bb = num(req, "bus", -1);
         e = (m < 0 || bb < 0 || bb > 1) ? ESP_ERR_INVALID_ARG : rbamp_bridge_i2c_set_bus((uint8_t)m, (uint8_t)bb, why, sizeof(why));

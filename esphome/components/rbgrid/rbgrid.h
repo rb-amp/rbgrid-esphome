@@ -12,6 +12,10 @@
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #ifdef USE_OTA_STATE_LISTENER
 #include "esphome/components/ota/ota_backend.h"
+#ifdef RBGRID_HA_TZ
+#include "esphome/components/time/real_time_clock.h"
+#include "esphome/core/preferences.h"
+#endif
 #endif
 
 namespace esphome {
@@ -63,6 +67,11 @@ class RBgridComponent : public Component
   void set_nodes_total_sensor(sensor::Sensor *s) { nodes_total_ = s; }
   void set_nodes_online_sensor(sensor::Sensor *s) { nodes_online_ = s; }
   void set_currency(const std::string &c) { currency_ = c; }
+#ifdef RBGRID_HA_TZ
+  /// Home Assistant's clock (time platform `homeassistant`): while the hub's own zone is still the default UTC,
+  /// the hub takes HA's time zone once, on the first sync that carries one.
+  void set_ha_time(time::RealTimeClock *t) { ha_time_ = t; }
+#endif
   /// Send the device's event log lines to HA as "esphome.rbgrid_event" {kind, level, message}.
   void set_events(bool on) { events_ = on; }
 
@@ -95,6 +104,11 @@ class RBgridComponent : public Component
   static void version_kick();
 
  protected:
+#ifdef RBGRID_HA_TZ
+  time::RealTimeClock *ha_time_{nullptr};
+  ESPPreferenceObject tz_pref_;
+  void adopt_ha_tz_();
+#endif
   struct Slot {
     text_sensor::TextSensor *name;
     sensor::Sensor *power;
@@ -104,9 +118,19 @@ class RBgridComponent : public Component
     sensor::Sensor *voltage;   // optional
     sensor::Sensor *cost;      // optional
     binary_sensor::BinarySensor *online{nullptr};   // optional
-    uint16_t unit{0};
+    uint16_t unit{0};          // the point holding the slot; for a waiting slot, the last one that held it
+    uint8_t state{0};          // SLOT_NEW / SLOT_HELD / SLOT_WAITING
     bool published_empty{false};
   };
+  // A slot never held a point (new points take these by themselves), holds one, or held one that was deleted or
+  // had its entity taken off: a waiting slot goes only to the point the user names, or back to the same point id,
+  // so an entity in HA never moves to another circuit on its own.
+  static constexpr uint8_t SLOT_NEW = 0, SLOT_HELD = 1, SLOT_WAITING = 2;
+  std::vector<uint16_t> no_entity_;   // points whose entity the user took off: they take no slot by themselves
+  bool slot_unit_exists_(uint16_t unit);
+  bool slot_point_(uint16_t unit);
+  std::string slots_json_();
+  std::string slot_set_(const char *json);
   void publish_frame_();
   void fire_event_(const char *msg, bool fail, uint32_t seq);
   bool events_{false};

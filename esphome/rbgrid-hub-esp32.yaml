@@ -10,7 +10,7 @@ esphome:
   name_add_mac_suffix: true   # several hubs in one home get distinct names
   project:
     name: rbgrid.hub_esp32
-    version: 1.3.1
+    version: 1.3.2
   # one HA device per point slot (rbgrid: slot_devices: true)
   devices:
     - id: rbgrid_point_1
@@ -54,7 +54,7 @@ logger:
   hardware_uart: UART0
 
 dashboard_import:
-  package_import_url: github://rb-amp/rbgrid-esphome/esphome/rbgrid-hub-esp32.yaml@v1.3.1
+  package_import_url: github://rb-amp/rbgrid-esphome/esphome/rbgrid-hub-esp32.yaml@v1.3.2
   import_full_config: false
 
 improv_serial:
@@ -127,21 +127,27 @@ wifi:
   post_connect_roaming: false   # roam scans take the radio off the ESP-NOW channel
 
 # The system clock comes from ESPHome; RBgrid's tariff zones and days use RBgrid's own time zone (set through
-# rbgrid_cmd, section "time"), not this one.
+# rbgrid_cmd, section "time"). While that zone is still the default UTC, the hub takes Home Assistant's zone once,
+# from the homeassistant clock below; a zone set on the hub is never replaced. Both clocks stay on UTC themselves.
 time:
   - platform: sntp
     id: sntp_time
+    timezone: UTC0
+  - platform: homeassistant
+    id: ha_time
+    timezone: UTC0
 
 external_components:
   - source:
       type: git
       url: https://github.com/rb-amp/rbgrid-esphome
-      ref: v1.3.1
+      ref: v1.3.2
       path: esphome/components
     components: [rbgrid]
 
 rbgrid:
   id: rb
+  homeassistant_time_id: ha_time   # a hub still on UTC takes HA's time zone once
   point_slots: 12           # fixed grid; points take free slots at runtime, no YAML change
   slot_current: true        # + "Point N current" per slot
   slot_devices: true        # each slot's entities under the sub-device rbgrid_point_N (declared above)

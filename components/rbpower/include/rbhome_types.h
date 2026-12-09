@@ -2654,6 +2654,15 @@ void rbpower_home_clear_inside_refs(rbpower_unit_id_t removed);
  */
 const rbpower_unit_definition_t* rbpower_home_get_unit_definition(rbpower_unit_id_t unit_id);
 
+/** @brief True when the point's source is an rbAmp BASIC module (on the hub's bus or behind a node). BASIC meters one
+ *  direction only, so a sensor orientation flip (invert_sign) has no use there: the clamp goes on along its arrow.
+ *  Weak default false in the core; the app (rbamp bridge + ESP-NOW hub) provides the real answer. */
+bool rbgrid_point_is_basic(uint16_t unit_id);
+/** @brief Module line of a node input point from its live samples: 0 BASIC, -1 not known (no sample, or a node firmware
+ *  that does not flag BASIC inputs: Node 2.0; from node RC7 on it does). STD is not inferred from a missing flag.
+ *  Weak default -1 in the core; the ESP-NOW hub answers. */
+int rbgrid_node_point_line(uint16_t unit_id);
+
 /**
  * @brief Move a live I2C unit onto another physical sensor, keeping ID/point/history/slot.
  *

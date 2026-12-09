@@ -615,6 +615,8 @@ char *rbgrid_build_schema_json(void)
         { "/api/v1/i2c/modules/{m}/address","POST", "n/a",       true,  false, "addr" },
         { "/api/v1/i2c/modules/{m}/bus","POST",     "n/a",       true,  false, "bus" },
         { "/api/v1/i2c/modules/{m}/drdy","POST",    "n/a",       true,  false, "gpio" },
+        { "/api/v1/i2c/modules/{m}/remove","POST",  "n/a",       true,  false, "(last-numbered module, not 0, no points)" },
+        { "/api/v1/i2c/address",        "POST",     "n/a",       true,  false, "bus,from,to (a module not added)" },
         { "/api/v1/i2c/buses/{b}",      "POST",     "n/a",       true,  true,  "sda,scl | off (board pin profile checked; applied after a restart: reboot_pending)" },
         { "/api/v1/led",                "GET,POST", "composite", true,  false, "status LEDs: GET what they show; POST mode(full|quiet|off), identify(seconds|true|false), ack(true)" },
         { "/api/v1/dynprice",           "GET,POST", "composite", true,  false, "dynamic price config, providers, live state" },

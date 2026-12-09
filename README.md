@@ -17,6 +17,8 @@ Home Assistant is the interface.
   <https://github.com/rb-amp/rbgrid-ha>, category Integration).
 - **Your own build / reference:** [`esphome/README.md`](esphome/README.md) covers the YAML, entities, updating and
   troubleshooting. The `rbgrid_cmd` reference is [`esphome/RBGRID_CMD.md`](esphome/RBGRID_CMD.md).
+- **Questions and discussion:** <https://github.com/rb-amp/RBgrid/discussions> (one place for all RBgrid repositories).
+  Bugs in this package: <https://github.com/rb-amp/rbgrid-esphome/issues>.
 
 **Hardware:** an ESP32 hub with **16 MB flash and PSRAM**. Ready-made images exist for ESP32-S3 N16R8 (every RBgrid hub board) and ESP32-WROVER (self-built hubs).
 Measurement comes from rbAmp I²C modules (<https://www.rbamp.com/?utm_source=github&utm_medium=referral&utm_campaign=rbgrid>).

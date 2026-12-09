@@ -463,50 +463,70 @@ static char* cmd_series(const cJSON* root)
     double from = cJSON_IsNumber(jf) ? jf->valuedouble : 0, to = cJSON_IsNumber(jt) ? jt->valuedouble : 4e9;
     uint32_t limit = cJSON_IsNumber(jl) ? (uint32_t)jl->valueint : 168;
     if (limit == 0 || limit > 720) limit = 168;
-    char* je = rbgrid_history_get_data(unit, (rbpower_period_t)period, (rbpower_data_type_t)1, 0, limit);   /* energy */
-    char* jc = rbgrid_history_get_data(unit, (rbpower_period_t)period, (rbpower_data_type_t)2, 0, limit);   /* economics */
-    cJSON* e = je ? cJSON_Parse(je) : NULL;
-    cJSON* c = jc ? cJSON_Parse(jc) : NULL;
-    free(je); free(jc);
-    if (!e) { cJSON_Delete(c); return cmd_ack_json("series", ps, "error", "history read failed (no records or flash unavailable)", NULL); }
-    cJSON* out = cJSON_CreateObject();
-    cJSON_AddStringToObject(out, "type", "series");
-    cJSON_AddStringToObject(out, "unit", us);
-    cJSON_AddStringToObject(out, "period", ps);
-    cJSON_AddStringToObject(out, "currency", rbpower_tariff_currency());
-    cJSON* cols = cJSON_AddArrayToObject(out, "cols");
-    static const char* const names[] = { "ts", "dur", "wh_in", "wh_out", "cost", "revenue", "q" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) cJSON_AddItemToArray(cols, cJSON_CreateString(names[i]));
-    cJSON* rows = cJSON_AddArrayToObject(out, "rows");
-    cJSON* ea = cJSON_GetObjectItem(e, "data");
-    cJSON* ca = c ? cJSON_GetObjectItem(c, "data") : NULL;
-    cJSON* r = NULL;
-    cJSON_ArrayForEach(r, ea) {
-        double ts = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "ts"));
-        if (ts < from || ts >= to) continue;
-        double cost = 0, rev = 0;
-        cJSON* k = NULL;
-        cJSON_ArrayForEach(k, ca) {
-            if (cJSON_GetNumberValue(cJSON_GetObjectItem(k, "ts")) == ts) {
-                cost = cJSON_GetNumberValue(cJSON_GetObjectItem(k, "c"));
-                rev = cJSON_GetNumberValue(cJSON_GetObjectItem(k, "r"));
-                if (isnan(cost)) cost = 0;
-                if (isnan(rev)) rev = 0;
-                break;
-            }
+    /* Page through the ring newest first (offset 0 = newest) until the records are older than `from`: reading only the
+     * newest `limit` records and filtering left every window older than them empty, so an import that pages back by
+     * time stopped after 720 hours. */
+    cJSON* out = NULL;
+    cJSON* rows = NULL;
+    uint32_t emitted = 0;
+    bool any_read = false, past_from = false;
+    const uint32_t PAGE = 120;
+    for (uint32_t off = 0; !past_from && emitted < limit; off += PAGE) {
+        char* je = rbgrid_history_get_data(unit, (rbpower_period_t)period, (rbpower_data_type_t)1, off, PAGE);   /* energy */
+        if (!je) break;
+        char* jc = rbgrid_history_get_data(unit, (rbpower_period_t)period, (rbpower_data_type_t)2, off, PAGE);   /* economics */
+        cJSON* e = cJSON_Parse(je);
+        cJSON* c = jc ? cJSON_Parse(jc) : NULL;
+        free(je); free(jc);
+        if (!e) { cJSON_Delete(c); break; }
+        any_read = true;
+        if (!out) {
+            out = cJSON_CreateObject();
+            cJSON_AddStringToObject(out, "type", "series");
+            cJSON_AddStringToObject(out, "unit", us);
+            cJSON_AddStringToObject(out, "period", ps);
+            cJSON_AddStringToObject(out, "currency", rbpower_tariff_currency());
+            cJSON* cols = cJSON_AddArrayToObject(out, "cols");
+            static const char* const names[] = { "ts", "dur", "wh_in", "wh_out", "cost", "revenue", "q" };
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) cJSON_AddItemToArray(cols, cJSON_CreateString(names[i]));
+            rows = cJSON_AddArrayToObject(out, "rows");
         }
-        double win = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "ec")), wout = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "es"));
-        cJSON* row = cJSON_CreateArray();
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(ts));
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(cJSON_GetNumberValue(cJSON_GetObjectItem(r, "dur"))));
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(isnan(win) ? 0 : round(win * 1000) / 1000));
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(isnan(wout) ? 0 : round(wout * 1000) / 1000));
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(round(cost * 1e6) / 1e6));
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(round(rev * 1e6) / 1e6));
-        cJSON_AddItemToArray(row, cJSON_CreateNumber(cJSON_GetNumberValue(cJSON_GetObjectItem(r, "q"))));
-        cJSON_AddItemToArray(rows, row);
+        cJSON* ea = cJSON_GetObjectItem(e, "data");
+        cJSON* ca = c ? cJSON_GetObjectItem(c, "data") : NULL;
+        int page_n = cJSON_GetArraySize(ea);
+        cJSON* r = NULL;
+        cJSON_ArrayForEach(r, ea) {
+            double ts = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "ts"));
+            if (ts > 0 && ts < from) { past_from = true; continue; }   /* newest first: the rest of the ring is older */
+            if (ts < from || ts >= to) continue;
+            if (emitted >= limit) break;
+            double cost = 0, rev = 0;
+            cJSON* k = NULL;
+            cJSON_ArrayForEach(k, ca) {
+                if (cJSON_GetNumberValue(cJSON_GetObjectItem(k, "ts")) == ts) {
+                    cost = cJSON_GetNumberValue(cJSON_GetObjectItem(k, "c"));
+                    rev = cJSON_GetNumberValue(cJSON_GetObjectItem(k, "r"));
+                    if (isnan(cost)) cost = 0;
+                    if (isnan(rev)) rev = 0;
+                    break;
+                }
+            }
+            double win = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "ec")), wout = cJSON_GetNumberValue(cJSON_GetObjectItem(r, "es"));
+            cJSON* row = cJSON_CreateArray();
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(ts));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(cJSON_GetNumberValue(cJSON_GetObjectItem(r, "dur"))));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(isnan(win) ? 0 : round(win * 1000) / 1000));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(isnan(wout) ? 0 : round(wout * 1000) / 1000));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(round(cost * 1e6) / 1e6));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(round(rev * 1e6) / 1e6));
+            cJSON_AddItemToArray(row, cJSON_CreateNumber(cJSON_GetNumberValue(cJSON_GetObjectItem(r, "q"))));
+            cJSON_AddItemToArray(rows, row);
+            emitted++;
+        }
+        cJSON_Delete(e); cJSON_Delete(c);
+        if ((uint32_t)page_n < PAGE) break;   /* ring exhausted */
     }
-    cJSON_Delete(e); cJSON_Delete(c);
+    if (!any_read || !out) return cmd_ack_json("series", ps, "error", "history read failed (no records or flash unavailable)", NULL);
     char* sres = cJSON_PrintUnformatted(out);
     cJSON_Delete(out);
     return sres;

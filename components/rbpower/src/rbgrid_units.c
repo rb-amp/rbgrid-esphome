@@ -263,6 +263,14 @@ char *rbgrid_units_mutate(rbpower_unit_id_t uid, const char *op, const char *jso
                 return rbu_reply(409, "{\"status\":\"error\",\"code\":\"ROLE_SUPPLY_LOCKED\",\"message\":\"supply roles are topology — change via wizard/rebind, not patch\"}");
             }
         }
+        {   /* a BASIC module meters one direction only: no orientation flip there, the clamp goes on along its arrow */
+            const cJSON *ji = cJSON_GetObjectItem(root, "invert_sign");
+            if (cJSON_IsTrue(ji) && rbgrid_point_is_basic(def->unit_id)) {
+                cJSON_Delete(root);
+                return rbu_reply(409, "{\"status\":\"error\",\"code\":\"BASIC_NO_INVERT\",\"field\":\"invert_sign\","
+                                      "\"message\":\"this point is on a BASIC module, which meters one direction only: fit the clamp along its arrow (Invert sign is for STD modules)\"}");
+            }
+        }
         /* apply — on a COPY in internal RAM, then one whole-struct write-back. The definitions live in
          * PSRAM; on ESP32 silicon < v3 byte stores into a PSRAM word (name[] starts 2 bytes into the word
          * that holds unit_id) were seen to zero the neighbouring byte of unit_id (0x0101 -> 0x0001, hub .139,

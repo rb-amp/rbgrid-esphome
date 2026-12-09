@@ -389,6 +389,11 @@ esp_err_t rbamp_bridge_i2c_add(uint8_t bus, uint8_t addr, int *m_out, char *why,
  * @return Other codes come from the rbamp library or from saving /rbamp.json.
  */
 esp_err_t rbamp_bridge_i2c_set_addr(uint8_t m, uint8_t addr, char *why, size_t wn);
+/** Change the address of an rbAmp module on bus @p b that is not added to the hub (from → to, verified by UID). The
+ *  target must be free on the bus; a configured but absent module at @p to joins at once. */
+esp_err_t rbamp_bridge_i2c_set_raw_addr(uint8_t b, uint8_t from, uint8_t to, char *why, size_t wn);
+/** Remove the last-numbered module (not module 0) from the configuration; refused while it has points. */
+esp_err_t rbamp_bridge_i2c_remove(uint8_t m, char *why, size_t wn);
 /**
  * @brief The user moved module @p m to the other bus (same address): drop its handle and re-join on @p bus.
  * @param[in]  m    Fleet index.

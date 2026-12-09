@@ -42,6 +42,9 @@ cJSON *rbact_rules_json(void);
 /**
  * @brief `set rules`: {"rules":[…]} replaces all rules; {"signal":{"buy_cheap_below":x|null,"sell_low_below":y|null}}
  *        sets the signal flags. A rejection names the field.
+ *        Ids are the hub's: a rule whose `id` names an existing rule keeps it; a rule without `id` keeps the id of
+ *        the existing rule with the same name and kind; every other rule is new and gets the next id, which no
+ *        rule has had before (an id the client made up is not taken). `get rules` shows the ids given.
  */
 esp_err_t rbact_set(const cJSON *data, char *err_field, size_t field_len, char *err_msg, size_t msg_len);
 /** @brief `get signal`: the price_signal JSON now. Caller deletes. */

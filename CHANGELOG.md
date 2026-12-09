@@ -1,5 +1,54 @@
 # Changelog
 
+## v1.3.2 — 2026-12-09
+
+The RBgrid core of firmware 1.3.2. What it brings to the ESPHome build:
+
+### Home Assistant slots: an entity never moves to another circuit by itself
+- **A point keeps its slot while it exists.** A node input or a whole node switched off keeps its slot and its
+  name; power, current and voltage read unknown and `Online` is off. Switched back on, it is in the same slot.
+  **Switching an input off no longer frees its slot** — to free or move a slot, use the commands below (or the
+  Slot column of the RBgrid panel, integration 0.2.11).
+- **A deleted point's slot waits.** New points take only slots that never held a point; a waiting slot goes to the
+  point the user names, or back to the same point id (a node input paired again).
+- **The user gives and takes slots:** `{"cmd":"get","section":"ha_slots"}` lists the slots and the points without
+  one (with the reason); `{"cmd":"set","section":"ha_slot","unit":"4D22","slot":10}` gives a slot,
+  `"slot":null` takes a point's entity off, `"slot":10,"unit":null` frees a waiting slot. Each change goes to the
+  event log.
+- The HA history of a slot's entities stays with the slot: after a slot is given to another point, its long-term
+  statistics continue with the new circuit.
+- The slot map from 1.3.1 is read as it is: held slots stay held.
+
+### Numbers never pass to a new owner
+- **A new point never gets a deleted point's id** (the hub hands out the next id after the highest ever given).
+- **Price-rule ids are the hub's:** a new rule gets an id no rule has had before; an id the client made up is not
+  taken. Rules saved by 1.3.1 keep their ids.
+
+### Time zone from Home Assistant
+- **A hub that still runs on the default UTC takes Home Assistant's time zone once,** at the first time sync. A zone
+  set by hand is kept. If your hub ran without a zone, the day boundary moves at that first sync: hourly energy and
+  the Energy dashboard stay right (they are built from hourly records); day and month records closed before the
+  switch stay in UTC days, and the zone cost of those hours was booked by UTC hours and is not recalculated.
+
+### Modules
+- **A module that answers on the bus but isn't added can be given another address:**
+  `{"cmd":"set","section":"i2c","data":{"op":"address","bus":0,"from":80,"to":81}}`, checked by the module's unique
+  ID. Moved to `0x50`, it becomes the hub's default module 0 at once.
+- **A module can be taken out of the configuration:** `{"op":"remove","module":N}`, the last-numbered one, not module
+  0, without points. Before, a module once added stayed configured, and one taken off the bus kept Module Missing on.
+
+### Fixed (core)
+- **No sign setting on a BASIC point: fit the clamp along its arrow.** A BASIC module meters one direction, so
+  `invert_sign` could only turn a correctly fitted clamp's consumption into export. The hub now refuses it on a BASIC
+  point (`409 BASIC_NO_INVERT`) and doesn't apply one set earlier, so a point where it was ticked reads right again from
+  the update on. What was booked as export before the update stays as it was. `invert_sign` stays for STD modules.
+- **Home Assistant history import past 720 hours.** The series reader read only the newest records, so the rbgrid
+  integration's import of older hours came back empty.
+- **Nodes keep talking to the hub after its Wi-Fi moves to another channel.** Node peers followed the start-up
+  channel, and every send to a node failed until a restart.
+- **A reversed clamp on a BASIC module behind a node** is handled as on the hub's own bus: live power 0 (never shown
+  as export), the point's `reversed` state, the hour flag REVERSE_LOST and an event.
+
 ## v1.3.1 — 2026-12-01
 
 The RBgrid core of firmware 1.3.1 (the first ESPHome release since 1.2.0; it includes the core 1.3.0). What it

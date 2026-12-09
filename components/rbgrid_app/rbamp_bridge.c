@@ -24,6 +24,7 @@
 
 #include "rbgrid_core.h"   /* rbgrid_nvs_open: RBgrid data in its NVS partition */
 #include "rbamp_bridge.h"
+#include "esp_now_hub.h"   /* rbgrid_point_is_basic: node inputs */
 #include "rbllm.h"   // setup events (module added / readdressed / moved, bus pins) for get_events
 #include "esp_heap_caps.h"
 #include "rbstats_v4_types.h"
@@ -3940,6 +3941,91 @@ esp_err_t rbamp_bridge_i2c_set_addr(uint8_t m, uint8_t addr, char *why, size_t w
     { char ei[40]; snprintf(ei, sizeof(ei), "module %u address 0x%02X->0x%02X bus %u", m, old, addr, b); rbllm_setup_event(ei); }
     rbpower_hw_rev_bump();
     return se;
+}
+
+/* A point on a BASIC module: a hub-bus rbAmp point whose module the descriptor names BASIC, or a node input whose
+ * samples carry the BASIC flag. A module not identified yet (absent since boot) counts as not BASIC. */
+bool rbgrid_point_is_basic(uint16_t unit_id)
+{
+    if (esp_now_hub_unit_is_basic(unit_id)) return true;
+    for (uint8_t m = 0; m < s_cfg.module_count && m < RBAMP_MAX_MODULES; ++m) {   /* the bridge's own entry→point map */
+        if (virt_is(m)) continue;
+        for (uint8_t e = 0; e < s_cfg.modules[m].entry_count && e < RBAMP_MAX_ENTRIES; ++e) {
+            if (s_cfg.modules[m].entries[e].unit_id != unit_id) continue;
+            rbpower_module_desc_t md;
+            return rbpower_get_module_desc(m, &md) && !strncmp(md.model, "BASIC", 5);
+        }
+    }
+    return false;
+}
+
+/* Remove a module from the hub's configuration. Only the last-numbered module and only without points: points hold
+ * their module by number, so taking one out of the middle would move every later module's points. Module 0 (the
+ * product default at 0x50) stays. The handle is not freed (another task may still hold the pointer; removal is rare). */
+esp_err_t rbamp_bridge_i2c_remove(uint8_t m, char *why, size_t wn)
+{
+    if (m >= s_cfg.module_count || virt_is(m)) { snprintf(why, wn, "no module %u", m); return ESP_ERR_INVALID_ARG; }
+    if (m == 0) { snprintf(why, wn, "module 0 is the hub's default module and stays"); return ESP_ERR_INVALID_STATE; }
+    if (m != s_cfg.module_count - 1) { snprintf(why, wn, "only the last module (%u) can be removed", s_cfg.module_count - 1); return ESP_ERR_INVALID_STATE; }
+    for (uint8_t e = 0; e < s_cfg.modules[m].entry_count && e < RBAMP_MAX_ENTRIES; ++e)
+        if (s_cfg.modules[m].entries[e].unit_id) { snprintf(why, wn, "module %u still has points: delete them first", m); return ESP_ERR_INVALID_STATE; }
+    if (rbamp_bridge_module_ota_busy(m)) { snprintf(why, wn, "module %u is updating", m); return ESP_ERR_INVALID_STATE; }
+    uint8_t b = s_cfg.modules[m].bus, a = s_cfg.modules[m].addr;
+    bus_take();
+    s_dev[m] = NULL;
+    memset(&s_cfg.modules[m], 0, sizeof(s_cfg.modules[m]));
+    s_cfg.module_count--;
+    bus_give();
+    esp_err_t se = save_cfg();
+    rbpower_set_module_desc(m, NULL);
+    classify_energy_modes(); publish_presence();
+    rbpower_diag_printf("m%u removed (bus %u 0x%02X), /rbamp.json: %s", m, b, a, esp_err_to_name(se));
+    { char ei[40]; snprintf(ei, sizeof(ei), "module %u removed (bus %u 0x%02X)", m, b, a); rbllm_setup_event(ei); }
+    rbpower_hw_rev_bump();
+    return se;
+}
+
+/* Change the address of an rbAmp module that answers on a bus but is not added to the hub (e.g. a second module at
+ * the factory 0x50 moved aside, or a module brought to 0x50 so the product-default module 0 takes it). The target
+ * must be free on the bus; it may be the address of a configured module that is absent (that module then joins at
+ * once). Verified by UID at the new address. */
+esp_err_t rbamp_bridge_i2c_set_raw_addr(uint8_t b, uint8_t from, uint8_t to, char *why, size_t wn)
+{
+    if (b >= RBAMP_MAX_BUSES || !s_bush[b]) { snprintf(why, wn, "bus %u is not running", b); return ESP_ERR_INVALID_STATE; }
+    if (from < 0x08 || from > 0x77 || to < 0x08 || to > 0x77) { snprintf(why, wn, "address out of 0x08-0x77"); return ESP_ERR_INVALID_ARG; }
+    if (from == to) return ESP_OK;
+    int mf = module_at(b, from);
+    if (mf >= 0 && s_dev[mf]) { snprintf(why, wn, "0x%02X is module %d: use its module number", from, mf); return ESP_ERR_INVALID_STATE; }
+    int mt = module_at(b, to);
+    if (mt >= 0 && s_dev[mt]) { snprintf(why, wn, "0x%02X is module %d, present", to, mt); return ESP_ERR_INVALID_STATE; }
+    rbamp_handle_t h = NULL, h2 = NULL;
+    uint8_t uid0[12] = {0}, uid1[12] = {0};
+    bool ans = false;
+    bus_take();
+    if (addr_answers_locked(b, to) == ESP_OK) {
+        bus_give(); snprintf(why, wn, "0x%02X is already taken on bus %u", to, b); return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t e = rbamp_new(s_bush[b], from, &h);
+    if (e == ESP_OK && h) e = rbamp_begin_resume(h);
+    if (e == ESP_OK) e = rbamp_read_uid(h, uid0);
+    if (e == ESP_OK) e = rbamp_prepare_address_change(h, to);
+    if (e == ESP_OK) e = rbamp_commit_address_change(h);
+    if (h) rbamp_del(h);
+    if (e == ESP_OK && rbamp_new(s_bush[b], to, &h2) == ESP_OK && h2) {
+        for (int i = 0; i < 10 && !ans; ++i) { vTaskDelay(pdMS_TO_TICKS(150)); ans = rbamp_probe(h2) == ESP_OK; }
+        if (ans && (rbamp_begin_resume(h2) != ESP_OK || rbamp_read_uid(h2, uid1) != ESP_OK || memcmp(uid0, uid1, 12) != 0)) ans = false;
+        rbamp_del(h2);
+    }
+    bus_give();
+    if (e != ESP_OK || !ans) {
+        snprintf(why, wn, "address change %s (%s) — the module may still answer at 0x%02X", e != ESP_OK ? "failed" : "not confirmed by UID",
+                 esp_err_to_name(e), from);
+        rbpower_diag_printf("FAIL bus %u address 0x%02X -> 0x%02X (not added): %s", b, from, to, why);
+        return e != ESP_OK ? e : ESP_ERR_INVALID_RESPONSE;
+    }
+    rbpower_diag_printf("bus %u: module at 0x%02X (not added) moved to 0x%02X (UID kept)", b, from, to);
+    if (mt >= 0) { probe_module((uint8_t)mt); classify_energy_modes(); publish_presence(); }   /* the configured module there joins now */
+    return ESP_OK;
 }
 
 /* The user moved a module to the other bus (same address there): drop its handle and re-join on the new bus.

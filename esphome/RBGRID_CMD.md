@@ -64,7 +64,7 @@ The command format is the same as RBgrid's MQTT `cmd` channel (`rbgrid_command_d
 | `espnow` | `/api/v1/espnow`: nodes, pairing state. `nodes_total` / `nodes_online` = paired nodes / online now; `paired_count` = nodes paired in the current pairing window (a restart gives them their points). Per node: `fw`, and from Node 2 on `version` (image version) and `chip` (`esp32` / `esp32s3`: which node image it takes); `node_ota` = the last node firmware update | |
 | `events` | The device's event log since a cursor: `"since":seq` (0 = the oldest kept line), `"limit"` ≤ 100 (default 50), `"level"` `event` (default: events + fails) \| `fail` \| `all`. Reply `{"type":"events","boot","first","next","more","lines":[{"seq","ts","up","lvl","msg"}]}`; pass `next` as the next `since`. Lines of earlier boots come from the log kept across restarts (event and `FAIL` lines; each carries its `boot` number), then this boot's lines. Use it after a reconnect to pick up what fired while HA was away (boot lines go out before HA connects) | |
 | `price` | Dynamic prices: state, the HA store and the resolved price per 15-min period (see "Dynamic prices") | |
-| `time` | The hub's own time zone (tariff zones, local days, cheap windows): `{"type":"time","timezone","time_valid","now","local"}`. A fresh hub runs on `UTC0` until a zone is set | |
+| `time` | The hub's own time zone (tariff zones, local days, cheap windows): `{"type":"time","timezone","time_valid","now","local"}`. A fresh hub runs on `UTC0` until a zone is set; with `homeassistant_time_id` (the ready-made images) it takes Home Assistant's zone once, on the first sync, while its own zone is still `UTC0`, and logs `time zone taken from Home Assistant: …`. A zone set on the hub is never replaced | |
 | `dynprice` | Price provider config, status and the provider catalogue (see "Dynamic prices") | |
 
 ### Change
@@ -76,6 +76,8 @@ The command format is the same as RBgrid's MQTT `cmd` channel (`rbgrid_command_d
 | `{"cmd":"set","section":"i2c","data":{"op":"scan","bus":0}}` | Devices answering on a bus (`bus` 0 or 1) |
 | `{"cmd":"set","section":"i2c","data":{"op":"add","bus":0,"addr":80}}` | Add a scanned rbAmp module on bus 0 or 1; up to eight modules per hub, in any split |
 | `{"cmd":"set","section":"i2c","data":{"op":"address","module":0,"addr":81}}` | Change a module's address |
+| `{"cmd":"set","section":"i2c","data":{"op":"address","bus":0,"from":80,"to":81}}` | Change the address of a module that answers on the bus but is not added (a second module at the factory 0x50, or a module brought to 0x50 so the default module 0 takes it). The target must be free on the bus; it may be the address of a configured module that is absent, which then joins at once. Checked by the module's UID |
+| `{"cmd":"set","section":"i2c","data":{"op":"remove","module":1}}` | Take a module out of the configuration: only the last-numbered one, not module 0, and only when it has no points (points hold their module by number) |
 | `{"cmd":"set","section":"i2c","data":{"op":"pins","bus":1,"sda":17,"scl":18}}` | Bus pins, checked against the board's pin profile (`get i2c` lists `pins_ok` and `pins_reserved`). Bus 1 works once it has pins. Applies after a restart |
 | `{"cmd":"set","section":"i2c","data":{"op":"bus","module":0,"bus":1}}` | The module's cable was moved to the other bus (same address): its points and history stay |
 | `{"cmd":"set","section":"i2c","data":{"op":"pause","module":0,"seconds":120}}` | Test only: stop polling a module for up to 3600 s (0 = resume). A poll hole: `Modules online` drops, the event log gets "poll paused / resumed (test)"; no `module_absent` (a real unplug raises that) |
@@ -98,7 +100,7 @@ These are the web app's point routes. The reply carries `data.code` (HTTP-style)
 | Op | Body | Notes |
 |---|---|---|
 | `create` | `"data":{"sensor":{"iface":"i2c","bus":0,"module":0,"ch":0},"name":"Main input","role":"MAIN_SUPPLY"}` | 201 with `unit_id`, `point`. 409 if the sensor is already bound |
-| `patch` | `"unit":"0100","data":{"name":..,"short_name":..,"role":..,"rated_power_w":..,"max_current_a":..,"phase":..,"group_id":..,"invert_sign":..,"inside":"0101"}` | Applies at once and persists. Supply roles are not patchable (409) |
+| `patch` | `"unit":"0100","data":{"name":..,"short_name":..,"role":..,"rated_power_w":..,"max_current_a":..,"phase":..,"group_id":..,"invert_sign":..,"inside":"0101"}` | Applies at once and persists. Supply roles are not patchable (409). `invert_sign` is refused on a point of a BASIC module (`BASIC_NO_INVERT`: fit the clamp along its arrow) and not applied there if set earlier |
 | `rebind` | `"unit":"0100","data":{"module":0,"ch":1}` | Move a point to another channel |
 | `rename` | `"unit":"0100","data":{"point":"kitchen"}` | Change the point slug |
 | `delete` | `"unit":"0100"` | Its history stays on flash, unreachable |
@@ -221,7 +223,8 @@ zone where none covers). Up to 8 rules; `set` with `"rules":[…]` replaces them
 | `cheapest` | `from_h` 0…23, `to_h` 0…24 (local; `to_h` ≤ `from_h` crosses midnight, equal = 24 h, 0…24 = the calendar day; `get` returns what was set), `periods` 1…96, `consecutive` | the current period is one of the `periods` cheapest of that day's window (or of the cheapest consecutive block) |
 | `deadline` | `deadline_h` 0…23, `periods`, `consecutive` | the same, over the 24 h ending at `deadline_h` ("N periods of run time before 07:00") |
 
-- Common fields: `id` (1…255), `name` (≤ 23 chars), `enabled` (default true).
+- Common fields: `id`, `name` (≤ 23 chars), `enabled` (default true).
+- **Ids are the hub's.** A rule whose `id` names an existing rule keeps it (an edit); a rule sent without `id` keeps the id of the existing rule with the same name and kind; every other rule is new and gets the next id, which no rule has had before (1…65535; an id the client made up, such as max + 1, is not taken). `get rules` shows the ids given. So a rule created after a deletion never takes over the deleted rule's entity or automation. Up to 1.3.1 the client's id (1…255) was taken as given, or the list position + 1; rules saved by 1.3.1 keep their ids.
 - **`get rules`** returns each rule with `state: {active, active_until, next_start, window_from?, window_until?}`
   (UTC s).
 - **Recompute:** windows are recomputed every ~30 s from the stored prices. Periods without a stored price count at the
@@ -316,7 +319,14 @@ Energy and money per stored period, joined on the device:
 | Nodes, Nodes online | count, diagnostic: paired ESP-NOW nodes / those online (a disabled node is not online) |
 | Point N name / power / energy in / energy out / current (voltage, cost optional: `slot_voltage`, `slot_cost`; cost = monetary, total; `Online` = connectivity, diagnostic: the point's source answers, unknown on an empty slot, `slot_online` default on) | 12 slots; a new point takes the first free slot. With `slot_devices: true` each slot is its own HA device `Point N` (declared under `esphome: devices:` as `rbgrid_point_N`), and its entity names are short: Name, Power, Energy in, Energy out, Current |
 
-A slot is released (Name "", values unknown) when its point is deleted, or when the user switches the point off: the whole node disabled, or that input disabled in the node settings (`set espnow configure`). Switching it back on gives the point the first free slot again, which may be a different one. A point whose source is merely absent (module or node silent) keeps its slot and name; only its live values go unknown.
+An entity belongs to its slot, so a slot never passes to another point by itself:
+- A new point takes the first slot that has never held a point. When there is none, the point has no entity until the user gives it one (`set ha_slot`); its hour statistics still reach HA through the rbgrid integration.
+- A point keeps its slot for as long as it exists. Switched off (the whole node disabled, or that input disabled in the node settings) it keeps the slot and its name; power, current and voltage read unknown and `Online` is off. Switched back on it is in the same slot. A point whose source is merely absent (module or node silent) also keeps its slot; only its live values go unknown.
+- A deleted point's slot **waits** (Name "", values unknown): only the same point id coming back (a node input paired again) takes it by itself; any other point gets it only from the user.
+- `{"cmd":"get","section":"ha_slots"}` lists every slot (`state` new / held / waiting, `unit`, or `last_unit` for a waiting one, `name`, `switched_off`) and the points without a slot with the `reason`: `no_free_slot`, `switched_off` (switched off before it had one), `entity_off`.
+- `{"cmd":"set","section":"ha_slot","unit":"4D22","slot":10}` gives slot 10 to the point; the slot must be new or waiting (`SLOT_HELD` otherwise), and a slot the point held before waits. Points listed in neither `slots` nor `unslotted` (the voltage bus, an inactive point) take no slot (`NOT_SLOT_POINT`). `{"cmd":"set","section":"ha_slot","unit":"4D2A","slot":null}` takes the point's entity off: its slot waits and the point takes no slot by itself until it is given one (a deleted point loses this setting). `{"cmd":"set","section":"ha_slot","slot":10,"unit":null}` turns a waiting slot back into a new one. Each change goes to the event log ("HA slot 10: point 4D22").
+- The HA history of a slot's entities stays with the slot: after the user gives a slot to another point, its long-term statistics continue with the new circuit.
+- Up to 1.3.1 a released slot went to the first point without one, and a point switched back on took the first free slot. The slot map file from 1.3.1 is read as it is: held slots stay held, free ones count as never used.
 
 Energy in/out **today** also qualify in the Energy dashboard pickers; pick the lifetime Energy in/out there. The first adoption fixes HA's entity ids: ship `friendly_name` (and `slot_devices`) before a device is first added, or the ids stay mixed.
 

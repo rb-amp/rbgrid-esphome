@@ -36,7 +36,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "rbstrutil.h"     /* rb_scat — bounded snprintf append */
+#include "rbstrutil.h"
+#include "nvs.h"     /* rb_scat — bounded snprintf append */
 
 //=============================================================================
 // HELPER FUNCTIONS for home_init
@@ -273,10 +274,16 @@ static void calculate_final_statistics(uint8_t unit_id, const rbpower_period_acc
  * convention; for a Generation point (RENEWABLE_SOURCE) the arrow points FROM the inverter, so its production
  * arrives as P > 0 and must be flipped to the hub's "out of the point" (P < 0, Energy Out). invert_sign remains
  * the per-install exception (a sensor fitted the other way) — the two combine by XOR. */
+bool __attribute__((weak)) rbgrid_point_is_basic(uint16_t unit_id) { (void)unit_id; return false; }
+
+/* invert_sign is not applied to a point on a BASIC module: BASIC meters one direction only (a negative reading is
+ * set to 0 before this boundary), so the flip could only turn a correctly fitted clamp's consumption into export.
+ * The clamp goes on along its arrow; the role's own flip (Generation) still applies. */
 static inline bool unit_orientation_inverted(const rbpower_unit_definition_t *d)
 {
     bool by_role = (d->role == RBPOWER_ROLE_RENEWABLE_SOURCE);
-    return by_role != (bool)d->sources[0].invert_sign;
+    bool inv = (bool)d->sources[0].invert_sign && !rbgrid_point_is_basic(d->unit_id);
+    return by_role != inv;
 }
 
 uint8_t find_unit_index_by_id(rbpower_unit_id_t unit_id) {
@@ -2765,6 +2772,63 @@ rbpower_unit_id_t rbpower_home_find_unit_by_point(const char* point)
     return RBPOWER_HOME_INVALID_ID;
 }
 
+/* The highest unit id ever handed out, kept in NVS: a new point gets the next one, never the id of a deleted
+ * point. A reused id carried the old point's identity into the new one — its entities and long-term statistics
+ * in Home Assistant (MQTT discovery and ESPHome both key on the id), its history in clients that cache by id.
+ * Seeded on first use from the ids still alive or still holding a history slot, so an upgraded hub continues
+ * above them. Only when the id space is used up (0x3FFF, ~16 000 creations) does it fall back to the smallest
+ * free id. */
+#define UID_HWM_NS  "rbhome_ids"
+#define UID_HWM_KEY "uid_hwm"
+static uint16_t s_uid_hwm;
+static bool s_uid_hwm_loaded;
+
+static void uid_hwm_save(uint16_t v)
+{
+    nvs_handle_t h;
+    if (rbgrid_nvs_open(UID_HWM_NS, NVS_READWRITE, &h) != ESP_OK) { ESP_LOGW("RBHOME", "unit id counter not saved"); return; }
+    if (nvs_set_u16(h, UID_HWM_KEY, v) != ESP_OK || nvs_commit(h) != ESP_OK) ESP_LOGW("RBHOME", "unit id counter not saved");
+    nvs_close(h);
+}
+
+static bool uid_occupied(uint16_t cand, const uint16_t *slot_units, int used_slots)
+{
+    if (find_unit_index_by_id((rbpower_unit_id_t)cand) != 0xFF) return true;
+    for (int s = 0; s < used_slots; s++) if (slot_units[s] == cand) return true;
+    return false;
+}
+
+/* First use after boot: the stored counter, raised to the ids still alive or still holding a history slot. */
+static void uid_hwm_load(const uint16_t *slot_units, int used_slots)
+{
+    if (s_uid_hwm_loaded) return;
+    s_uid_hwm_loaded = true;
+    uint16_t v = 0;
+    nvs_handle_t h;
+    if (rbgrid_nvs_open(UID_HWM_NS, NVS_READONLY, &h) == ESP_OK) { nvs_get_u16(h, UID_HWM_KEY, &v); nvs_close(h); }
+    uint16_t seed = v;
+    for (int i = 0; i < RBPOWER_MAX_HOME_UNITS; i++) {
+        if (!g_unit_id_map[i].is_valid) continue;
+        uint16_t id = g_unit_id_map[i].unit_id;
+        if (id >= 0x0100 && id <= 0x3FFF && id > seed) seed = id;
+    }
+    for (int s = 0; s < used_slots; s++)
+        if (slot_units[s] >= 0x0100 && slot_units[s] <= 0x3FFF && slot_units[s] > seed) seed = slot_units[s];
+    s_uid_hwm = seed;
+    if (seed != v) uid_hwm_save(seed);
+}
+
+/* A point is being deleted: its id counts as given, even if no point was created since boot. */
+static void uid_hwm_note(uint16_t id)
+{
+    if (id < 0x0100 || id > 0x3FFF) return;
+    uint16_t slot_units[64];
+    int used_slots = 0;
+    if (!s_uid_hwm_loaded && rbpower_flash_slot_map_get(slot_units, 64, &used_slots) != ESP_OK) used_slots = 0;
+    uid_hwm_load(slot_units, used_slots);
+    if (id > s_uid_hwm) { s_uid_hwm = id; uid_hwm_save(id); }
+}
+
 rbpower_unit_id_t rbpower_home_alloc_unit_id(void)
 {
     /* Occupancy = live units + flash slot map (a freed unit's history slot keeps its unit_id in
@@ -2772,14 +2836,20 @@ rbpower_unit_id_t rbpower_home_alloc_unit_id(void)
     uint16_t slot_units[64];
     int used_slots = 0;
     if (rbpower_flash_slot_map_get(slot_units, 64, &used_slots) != ESP_OK) used_slots = 0;
+    uid_hwm_load(slot_units, used_slots);
 
+    uint16_t start = s_uid_hwm < 0x0100 ? 0x0100 : (uint16_t)(s_uid_hwm + 1);
+    for (uint32_t cand = start; cand <= 0x3FFF; cand++) {
+        if (uid_occupied((uint16_t)cand, slot_units, used_slots)) continue;
+        s_uid_hwm = (uint16_t)cand;
+        uid_hwm_save(s_uid_hwm);
+        return (rbpower_unit_id_t)cand;
+    }
+    /* Every id up to 0x3FFF has been handed out once: reuse the smallest free one rather than refuse. */
     for (uint16_t cand = 0x0100; cand <= 0x3FFF; cand++) {
-        if (find_unit_index_by_id((rbpower_unit_id_t)cand) != 0xFF) continue;
-        bool in_slot_map = false;
-        for (int s = 0; s < used_slots; s++) {
-            if (slot_units[s] == cand) { in_slot_map = true; break; }
-        }
-        if (!in_slot_map) return (rbpower_unit_id_t)cand;
+        if (uid_occupied(cand, slot_units, used_slots)) continue;
+        ESP_LOGW("RBHOME", "unit id space used up once; reusing %04X", cand);
+        return (rbpower_unit_id_t)cand;
     }
     return RBPOWER_HOME_INVALID_ID;
 }
@@ -2849,6 +2919,7 @@ rbpower_err_t rbpower_home_remove_unit(rbpower_unit_id_t unit_id)
         return RBPOWER_ERR_INVALID_STATE;
     }
 
+    uid_hwm_note(unit_id);                          /* its id is never handed to a later point */
     rbpower_tariff_net_metering_forget(unit_id);   /* a later point with this id must not inherit its credit/period */
     rbpower_home_lock();
     {   /* A further supply point (one point per phase of a split three-phase input) carries its own lifetime totals,
@@ -3125,7 +3196,7 @@ void rbpower_set_unit_ct_load(rbpower_unit_id_t unit_id, float load_pct, uint8_t
 {
     uint8_t i = find_unit_index_by_id(unit_id);
     if (i >= RBPOWER_MAX_HOME_UNITS) return;
-    s_ct_known[i] = load_pct >= 0.0f;
+    s_ct_known[i] = load_pct >= 0.0f || state != 0;   /* a state without a load (a node's reversed BASIC input) */
     s_ct_load_pct[i] = load_pct;
     s_ct_state[i] = state;
 }

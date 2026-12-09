@@ -93,8 +93,15 @@ typedef struct __attribute__((packed)) {
     float    p_active;     ///< signed: + import / - export
     int16_t  pf_x1000;     ///< power factor × 1000
     uint16_t freq_x100;    ///< mains frequency (Hz × 100)
-    uint8_t  flags;        ///< bit0 valid, bit1 direction_export
+    uint8_t  flags;        ///< bit0 valid, bit1 direction_export, bit2 RBN_RT_F_BASIC, bit3 RBN_RT_F_REVERSED
 } rbn_rt_rec_t;
+/** @brief rbn_rt_rec_t::flags bit2: the input belongs to a BASIC module, which meters consumption only. The node sends
+ *  the power as measured; the hub shows a negative one as 0, the way it treats a BASIC module wired to it. Older hubs
+ *  ignore the bit. */
+#define RBN_RT_F_BASIC    0x04u
+/** @brief rbn_rt_rec_t::flags bit3: reverse flow on a BASIC input (P below -1.5 % of clamp nominal x voltage in 3 of the
+ *  last 5 reads, mains present): the clamp is probably the wrong way round, and that energy is not metered. */
+#define RBN_RT_F_REVERSED 0x08u
 
 /** @brief 0x02 REALTIME frame: header + rec_count + rec_count*records. */
 typedef struct __attribute__((packed)) {

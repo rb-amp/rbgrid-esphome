@@ -22,7 +22,7 @@ extern "C" {
 #include "littlefs_raw.h"   // the slot map lives in the core's config store
 #include "cJSON.h"
 #include "esp_now_hub.h"
-#include "rbamp_bridge.h"   // module counts   // points switched off by the user free their slots
+#include "rbamp_bridge.h"   // module counts
 #include "rbevlog.h"    // event lines → HA events
 #include "rbdynprice.h"  // dynamic prices: HA is a provider here
 }
@@ -305,7 +305,100 @@ void RBgridComponent::setup() {
 #ifdef USE_OTA_STATE_LISTENER
   ota::get_global_ota_callback()->add_global_state_listener(this);
 #endif
+#ifdef RBGRID_HA_TZ
+  if (this->ha_time_ != nullptr) {
+    this->tz_pref_ = global_preferences->make_preference<uint8_t>(0x52425A31UL);   // "RBZ1": HA zone handled once
+    // HA sends the epoch first and the zone right after it in the same reply: look a moment later
+    this->ha_time_->add_on_time_sync_callback(
+        [this]() { this->set_timeout("rb_ha_tz", 1500, [this]() { this->adopt_ha_tz_(); }); });
+  }
+#endif
 }
+
+#ifdef RBGRID_HA_TZ
+// POSIX TZ offset text: hours west of UTC, "[-]h[:mm[:ss]]"
+static void posix_offset(std::string &out, int32_t s) {
+  char b[16];
+  if (s < 0) { out += '-'; s = -s; }
+  int h = s / 3600, m = (s % 3600) / 60, sec = s % 60;
+  if (sec) snprintf(b, sizeof(b), "%d:%02d:%02d", h, m, sec);
+  else if (m) snprintf(b, sizeof(b), "%d:%02d", h, m);
+  else snprintf(b, sizeof(b), "%d", h);
+  out += b;
+}
+static void posix_name(std::string &out, int32_t s) {   // "<+0100>" for UTC+1 (offsets are positive west)
+  int32_t e = -s;
+  char b[16];
+  snprintf(b, sizeof(b), "<%c%02d%02d>", e < 0 ? '-' : '+', std::abs(e) / 3600, (std::abs(e) % 3600) / 60);
+  out += b;
+}
+static bool posix_rule(std::string &out, const time::DSTRule &r) {
+  char b[24];
+  switch (r.type) {
+    case time::DSTRuleType::MONTH_WEEK_DAY: snprintf(b, sizeof(b), ",M%u.%u.%u", r.month, r.week, r.day_of_week); break;
+    case time::DSTRuleType::JULIAN_NO_LEAP: snprintf(b, sizeof(b), ",J%u", r.day); break;
+    case time::DSTRuleType::DAY_OF_YEAR: snprintf(b, sizeof(b), ",%u", r.day); break;
+    default: return false;
+  }
+  out += b;
+  if (r.time_seconds != 7200) { out += '/'; posix_offset(out, r.time_seconds); }
+  return true;
+}
+
+// The hub's time zone decides local days, tariff zones and cheap windows. A new hub runs on UTC until a zone is set;
+// in this build Home Assistant already knows the home's zone, so the hub takes it, once, while its own is the default.
+// A zone set on the hub (panel, command) is never replaced: after the first decision the hub doesn't look again.
+void RBgridComponent::adopt_ha_tz_() {
+  uint8_t done = 0;
+  if (this->tz_pref_.load(&done) && done) return;
+  if (!s_core_up.load()) { this->set_timeout("rb_ha_tz", 10000, [this]() { this->adopt_ha_tz_(); }); return; }
+  const time::ParsedTimezone &tz = time::get_global_tz();
+  if (tz.std_offset_seconds == 0 && !tz.has_dst()) return;   // HA on UTC, or no zone sent yet: nothing to take
+  std::string cur;
+  {
+    cJSON *r = cJSON_Parse(this->command("{\"cmd\":\"get\",\"section\":\"time\"}").c_str());
+    const cJSON *d = r ? cJSON_GetObjectItem(r, "data") : nullptr;
+    const char *z = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_IsObject(d) ? d : r, "timezone"));
+    if (z) cur = z;
+    cJSON_Delete(r);
+  }
+  done = 1;
+  if (!cur.empty() && cur != "UTC0" && cur != "UTC") {
+    ESP_LOGI(TAG, "time zone: the hub's own zone '%s' is kept (Home Assistant's is not taken)", cur.c_str());
+    this->tz_pref_.save(&done);
+    return;
+  }
+  std::string p;
+  posix_name(p, tz.std_offset_seconds);
+  posix_offset(p, tz.std_offset_seconds);
+  if (tz.has_dst()) {
+    posix_name(p, tz.dst_offset_seconds);
+    if (tz.dst_offset_seconds != tz.std_offset_seconds - 3600) posix_offset(p, tz.dst_offset_seconds);
+    if (!posix_rule(p, tz.dst_start) || !posix_rule(p, tz.dst_end)) {
+      ESP_LOGW(TAG, "time zone: Home Assistant's summer-time rule could not be written as POSIX; the hub stays on UTC");
+      return;
+    }
+  }
+  cJSON *q = cJSON_CreateObject();
+  cJSON_AddStringToObject(q, "cmd", "set");
+  cJSON_AddStringToObject(q, "section", "time");
+  cJSON_AddStringToObject(cJSON_AddObjectToObject(q, "data"), "timezone", p.c_str());
+  char *qs = cJSON_PrintUnformatted(q);
+  cJSON_Delete(q);
+  std::string reply = qs ? this->command(qs) : std::string();
+  free(qs);
+  if (reply.find("\"error\"") != std::string::npos || reply.empty()) {
+    ESP_LOGW(TAG, "time zone: the hub refused Home Assistant's zone '%s': %s", p.c_str(), reply.c_str());
+    return;   // not marked: the next sync tries again
+  }
+  this->tz_pref_.save(&done);
+  ESP_LOGI(TAG, "time zone: taken from Home Assistant: %s", p.c_str());
+  char line[96];
+  snprintf(line, sizeof(line), "time zone taken from Home Assistant: %s", p.c_str());
+  rbevlog_add(line);
+  version_kick();
+}
+#endif
 
 #ifdef USE_OTA_STATE_LISTENER
 void RBgridComponent::on_ota_global_state(ota::OTAState state, float progress, uint8_t error, ota::OTAComponent *comp) {
@@ -349,31 +442,196 @@ void RBgridComponent::loop() {
   }
 }
 
-// Slot map file: a JSON-ish line of unit ids, one per slot ("[1536,27400,0,...]"); 0 = free.
+// Slot map file. Version 2: {"v":2,"s":[[unit,state],...],"x":[unit,...]} — per slot the unit and its state,
+// and the points whose entity was taken off. Version 1 (up to 1.3.1): "[unit,unit,0,...]", 0 = free.
 void RBgridComponent::load_map_() {
   this->map_loaded_ = true;
-  char buf[MAX_POINTS * 6 + 8] = {0};
+  static char buf[2048];
   size_t n = 0;
   if (littlefs_raw_read(SLOT_MAP_FILE, buf, sizeof(buf) - 1, &n) != ESP_OK || n == 0) return;
   buf[n] = '\0';
-  const char *p = strchr(buf, '[');
-  for (size_t i = 0; p && i < this->slots_.size(); i++) {
-    unsigned v = 0;
-    if (sscanf(p + 1, "%u", &v) != 1) break;
-    this->slots_[i].unit = (uint16_t) v;
-    p = strchr(p + 1, ',');
+  cJSON *j = cJSON_Parse(buf);
+  if (cJSON_IsArray(j)) {   // version 1: a held slot keeps its point, a free one counts as never used
+    for (size_t i = 0; i < this->slots_.size() && i < (size_t) cJSON_GetArraySize(j); i++) {
+      const cJSON *v = cJSON_GetArrayItem(j, i);
+      uint16_t u = cJSON_IsNumber(v) ? (uint16_t) v->valuedouble : 0;
+      this->slots_[i].unit = u;
+      this->slots_[i].state = u ? SLOT_HELD : SLOT_NEW;
+    }
+  } else if (cJSON_IsObject(j)) {
+    const cJSON *sa = cJSON_GetObjectItem(j, "s"), *xa = cJSON_GetObjectItem(j, "x");
+    for (size_t i = 0; cJSON_IsArray(sa) && i < this->slots_.size() && i < (size_t) cJSON_GetArraySize(sa); i++) {
+      const cJSON *e = cJSON_GetArrayItem(sa, i);
+      const cJSON *u = cJSON_GetArrayItem(e, 0), *st = cJSON_GetArrayItem(e, 1);
+      this->slots_[i].unit = cJSON_IsNumber(u) ? (uint16_t) u->valuedouble : 0;
+      this->slots_[i].state = cJSON_IsNumber(st) && st->valueint <= SLOT_WAITING ? (uint8_t) st->valueint : SLOT_NEW;
+      if (this->slots_[i].unit == 0 && this->slots_[i].state == SLOT_HELD) this->slots_[i].state = SLOT_NEW;
+    }
+    const cJSON *x;
+    if (cJSON_IsArray(xa)) cJSON_ArrayForEach(x, xa) if (cJSON_IsNumber(x) && this->no_entity_.size() < MAX_POINTS)
+      this->no_entity_.push_back((uint16_t) x->valuedouble);
   }
+  cJSON_Delete(j);
 }
 
 void RBgridComponent::save_map_() {
-  std::string s = "[";
+  std::string s = "{\"v\":2,\"s\":[";
   for (size_t i = 0; i < this->slots_.size(); i++) {
     if (i) s += ",";
-    s += std::to_string(this->slots_[i].unit);
+    s += "[" + std::to_string(this->slots_[i].unit) + "," + std::to_string(this->slots_[i].state) + "]";
   }
-  s += "]";
+  s += "],\"x\":[";
+  for (size_t i = 0; i < this->no_entity_.size(); i++) {
+    if (i) s += ",";
+    s += std::to_string(this->no_entity_[i]);
+  }
+  s += "]}";
   esp_err_t e = littlefs_raw_write(SLOT_MAP_FILE, s.c_str(), s.size());
   if (e != ESP_OK) ESP_LOGW(TAG, "slot map not saved: %s", esp_err_to_name(e));
+}
+
+// The point still exists on the hub (switched off or without its source included); only a deleted one is gone.
+bool RBgridComponent::slot_unit_exists_(uint16_t unit) {
+  rbpower_home_lock();
+  bool ok = rbpower_home_get_unit_definition(unit) != nullptr;
+  rbpower_home_unlock();
+  return ok;
+}
+
+// The point is one the slots publish (the points snapshot: active, not the voltage bus).
+bool RBgridComponent::slot_point_(uint16_t unit) {
+  static rbgrid_point_snap_t pts[MAX_POINTS];
+  rbpower_home_lock();
+  int n = rbgrid_core_points_snapshot(pts, MAX_POINTS);
+  rbpower_home_unlock();
+  for (int k = 0; k < n; k++) if (pts[k].unit_id == unit) return true;
+  return false;
+}
+
+static void unit_hex(char *out, uint16_t u) { snprintf(out, 8, "%04X", (unsigned) u); }
+
+static bool parse_unit(const cJSON *j, uint16_t *out) {
+  if (cJSON_IsNumber(j) && j->valuedouble >= 1 && j->valuedouble <= 0xFFFF) { *out = (uint16_t) j->valuedouble; return true; }
+  const char *s = cJSON_GetStringValue(j);
+  if (s == nullptr || !s[0] || strlen(s) > 4) return false;
+  char *end = nullptr;
+  unsigned long v = strtoul(s, &end, 16);
+  if (*end || v == 0) return false;
+  *out = (uint16_t) v;
+  return true;
+}
+
+// {"cmd":"get","section":"ha_slots"}: every slot with its point and state, and the points without a slot and why.
+std::string RBgridComponent::slots_json_() {
+  if (!this->map_loaded_) this->load_map_();
+  static rbgrid_point_snap_t pts[MAX_POINTS];
+  rbpower_home_lock();
+  int n = rbgrid_core_points_snapshot(pts, MAX_POINTS);
+  rbpower_home_unlock();
+  cJSON *o = cJSON_CreateObject();
+  cJSON_AddStringToObject(o, "status", "ok");
+  cJSON *sa = cJSON_AddArrayToObject(o, "slots");
+  static const char *const ST[] = {"new", "held", "waiting"};
+  char hx[8];
+  for (size_t i = 0; i < this->slots_.size(); i++) {
+    const Slot &sl = this->slots_[i];
+    cJSON *e = cJSON_CreateObject();
+    cJSON_AddNumberToObject(e, "slot", (double) (i + 1));
+    cJSON_AddStringToObject(e, "state", ST[sl.state <= SLOT_WAITING ? sl.state : 0]);
+    if (sl.unit) {
+      unit_hex(hx, sl.unit);
+      cJSON_AddStringToObject(e, sl.state == SLOT_HELD ? "unit" : "last_unit", hx);
+    }
+    for (int k = 0; k < n; k++) if (pts[k].unit_id == sl.unit && sl.unit) {
+      cJSON_AddStringToObject(e, "name", pts[k].name[0] ? pts[k].name : pts[k].point);
+      break;
+    }
+    if (sl.state == SLOT_HELD) cJSON_AddBoolToObject(e, "switched_off", esp_now_hub_unit_switched_off(sl.unit));
+    cJSON_AddItemToArray(sa, e);
+  }
+  cJSON *ua = cJSON_AddArrayToObject(o, "unslotted");
+  for (int k = 0; k < n; k++) {
+    bool held = false;
+    for (auto &sl : this->slots_) if (sl.state == SLOT_HELD && sl.unit == pts[k].unit_id) { held = true; break; }
+    if (held) continue;
+    cJSON *e = cJSON_CreateObject();
+    unit_hex(hx, pts[k].unit_id);
+    cJSON_AddStringToObject(e, "unit", hx);
+    cJSON_AddStringToObject(e, "name", pts[k].name[0] ? pts[k].name : pts[k].point);
+    bool x = std::find(this->no_entity_.begin(), this->no_entity_.end(), pts[k].unit_id) != this->no_entity_.end();
+    cJSON_AddStringToObject(e, "reason", x ? "entity_off" : esp_now_hub_unit_switched_off(pts[k].unit_id) ? "switched_off"
+                                                                                                      : "no_free_slot");
+    cJSON_AddItemToArray(ua, e);
+  }
+  char *r = cJSON_PrintUnformatted(o);
+  cJSON_Delete(o);
+  std::string out(r ? r : "{\"status\":\"error\",\"message\":\"no memory\"}");
+  free(r);
+  return out;
+}
+
+// {"cmd":"set","section":"ha_slot", ...}:
+//   "unit":U,"slot":N     give slot N (new or waiting) to point U; a slot U held before waits
+//   "unit":U,"slot":null  take point U's entity off: its slot waits, U takes no slot by itself
+//   "slot":N,"unit":null  a waiting slot becomes new again (new points may take it by themselves)
+std::string RBgridComponent::slot_set_(const char *json) {
+  if (!this->map_loaded_) this->load_map_();
+  cJSON *q = cJSON_Parse(json);
+  const cJSON *ju = cJSON_GetObjectItem(q, "unit"), *js = cJSON_GetObjectItem(q, "slot");
+  std::string err;
+  char msg[160] = "";
+  uint16_t u = 0;
+  int sn = cJSON_IsNumber(js) ? js->valueint : 0;
+  const int ns = (int) this->slots_.size();
+  auto fail = [&](const char *code, const char *m) {
+    err = std::string("{\"status\":\"error\",\"code\":\"") + code + "\",\"message\":\"" + m + "\"}";
+  };
+  if (ju == nullptr || js == nullptr) {
+    fail("BAD_ARGS", "need unit and slot (slot null takes the entity off; unit null frees a waiting slot)");
+  } else if (cJSON_IsNull(ju)) {
+    if (sn < 1 || sn > ns) fail("BAD_SLOT", "no such slot");
+    else if (this->slots_[sn - 1].state == SLOT_HELD) fail("SLOT_HELD", "the slot holds a point: take its entity off first");
+    else {
+      this->slots_[sn - 1].state = SLOT_NEW;
+      this->slots_[sn - 1].unit = 0;
+      snprintf(msg, sizeof(msg), "HA slot %d: free for new points", sn);
+    }
+  } else if (!parse_unit(ju, &u) || !this->slot_unit_exists_(u)) {
+    fail("NO_POINT", "no such point");
+  } else if (cJSON_IsNull(js)) {
+    for (int i = 0; i < ns; i++) if (this->slots_[i].state == SLOT_HELD && this->slots_[i].unit == u) {
+      this->slots_[i].state = SLOT_WAITING;
+      this->slots_[i].published_empty = false;
+    }
+    if (std::find(this->no_entity_.begin(), this->no_entity_.end(), u) == this->no_entity_.end()) {
+      if (this->no_entity_.size() >= (size_t) MAX_POINTS) this->no_entity_.erase(this->no_entity_.begin());
+      this->no_entity_.push_back(u);
+    }
+    snprintf(msg, sizeof(msg), "HA slot: point %04X has no entity now", (unsigned) u);
+  } else if (sn < 1 || sn > ns) {
+    fail("BAD_SLOT", "no such slot");
+  } else if (!this->slot_point_(u)) {
+    fail("NOT_SLOT_POINT", "this point is not published through slots (the voltage bus, or an inactive point)");
+  } else if (this->slots_[sn - 1].state == SLOT_HELD && this->slots_[sn - 1].unit != u) {
+    fail("SLOT_HELD", "the slot holds another point: take its entity off first");
+  } else {
+    for (int i = 0; i < ns; i++) if (i != sn - 1 && this->slots_[i].state == SLOT_HELD && this->slots_[i].unit == u) {
+      this->slots_[i].state = SLOT_WAITING;
+      this->slots_[i].published_empty = false;
+    }
+    this->slots_[sn - 1].unit = u;
+    this->slots_[sn - 1].state = SLOT_HELD;
+    this->slots_[sn - 1].published_empty = false;
+    this->no_entity_.erase(std::remove(this->no_entity_.begin(), this->no_entity_.end(), u), this->no_entity_.end());
+    snprintf(msg, sizeof(msg), "HA slot %d: point %04X", sn, (unsigned) u);
+  }
+  cJSON_Delete(q);
+  if (!err.empty()) return err;
+  this->save_map_();
+  ESP_LOGI(TAG, "%s", msg);
+  rbevlog_add(msg);
+  frame_ready.store(true);   // publish the change on the next loop, not on the next 3 s tick
+  return std::string("{\"status\":\"ok\",\"message\":\"") + msg + "\"}";
 }
 
 void RBgridComponent::publish_frame_() {
@@ -444,28 +702,39 @@ void RBgridComponent::publish_frame_() {
 
   if (!this->map_loaded_) this->load_map_();
   bool changed = false;
-  // Free the slots of points that are gone.
+  // A deleted point's slot waits (it keeps the id, so the same point id coming back — a node input — takes it
+  // again). A point switched off keeps its slot. Neither goes to another point by itself.
   for (auto &sl : this->slots_) {
-    if (sl.unit == 0) continue;
-    bool found = false;
-    for (int k = 0; k < n && !found; k++) found = pts[k].unit_id == sl.unit && !esp_now_hub_unit_switched_off(sl.unit);
-    if (!found) { sl.unit = 0; sl.published_empty = false; changed = true; }
+    if (sl.state != SLOT_HELD) continue;
+    bool live = false;
+    for (int k = 0; k < n && !live; k++) live = pts[k].unit_id == sl.unit;
+    if (!live && !this->slot_unit_exists_(sl.unit)) { sl.state = SLOT_WAITING; sl.published_empty = false; changed = true; }
   }
-  // Give new points the first free slot, in point-list order.
+  // "Entity off" is the point's own setting: a deleted point loses it (a node input paired again starts fresh).
+  for (size_t i = 0; i < this->no_entity_.size();) {
+    bool live = false;
+    for (int k = 0; k < n && !live; k++) live = pts[k].unit_id == this->no_entity_[i];
+    if (!live && !this->slot_unit_exists_(this->no_entity_[i])) { this->no_entity_.erase(this->no_entity_.begin() + i); changed = true; }
+    else i++;
+  }
+  // A point without a slot: back to the slot waiting for its own id, else the first slot never used.
   for (int k = 0; k < n; k++) {
+    const uint16_t u = pts[k].unit_id;
     bool mapped = false;
-    for (auto &sl : this->slots_) if (sl.unit == pts[k].unit_id) { mapped = true; break; }
-    if (mapped || esp_now_hub_unit_switched_off(pts[k].unit_id)) continue;   // switched off by the user: no slot
-    for (auto &sl : this->slots_) {
-      if (sl.unit == 0) { sl.unit = pts[k].unit_id; sl.published_empty = false; changed = true; break; }
-    }
+    for (auto &sl : this->slots_) if (sl.state == SLOT_HELD && sl.unit == u) { mapped = true; break; }
+    if (mapped || esp_now_hub_unit_switched_off(u)) continue;   // switched off before it had a slot: none yet
+    if (std::find(this->no_entity_.begin(), this->no_entity_.end(), u) != this->no_entity_.end()) continue;
+    Slot *pick = nullptr;
+    for (auto &sl : this->slots_) if (sl.state == SLOT_WAITING && sl.unit == u) { pick = &sl; break; }
+    if (pick == nullptr) for (auto &sl : this->slots_) if (sl.state == SLOT_NEW) { pick = &sl; break; }
+    if (pick != nullptr) { pick->unit = u; pick->state = SLOT_HELD; pick->published_empty = false; changed = true; }
   }
   if (changed) this->save_map_();
 
   for (auto &sl : this->slots_) {
     const rbgrid_point_snap_t *pt = nullptr;
-    for (int k = 0; k < n && pt == nullptr; k++) if (pts[k].unit_id == sl.unit) pt = &pts[k];
-    if (pt == nullptr) {   // empty slot: publish once
+    if (sl.state == SLOT_HELD) for (int k = 0; k < n && pt == nullptr; k++) if (pts[k].unit_id == sl.unit) pt = &pts[k];
+    if (pt == nullptr) {   // empty slot (new, waiting, or its point inactive): publish once
       if (!sl.published_empty) {
         sl.published_empty = true;
         sl.name->publish_state("");
@@ -481,14 +750,15 @@ void RBgridComponent::publish_frame_() {
     }
     const char *label = pt->name[0] ? pt->name : pt->point;
     if (sl.name->state != label) sl.name->publish_state(label);
-    sl.power->publish_state(pt->present ? pt->p_w : NAN);   // a point whose source is absent reads unknown
+    const bool live = pt->present && !esp_now_hub_unit_switched_off(sl.unit);   // switched off: keeps the slot, reads unknown
+    sl.power->publish_state(live ? pt->p_w : NAN);   // a point whose source is absent reads unknown
     sl.energy_in->publish_state((float) (pt->e_in_wh / 1000.0));
     sl.energy_out->publish_state((float) (pt->e_out_wh / 1000.0));
-    pub_(sl.current, pt->present ? pt->i_a : NAN);
-    pub_(sl.voltage, (pt->present && pt->v_v > 0) ? pt->v_v : NAN);
+    pub_(sl.current, live ? pt->i_a : NAN);
+    pub_(sl.voltage, (live && pt->v_v > 0) ? pt->v_v : NAN);
     pub_(sl.cost, (float) pt->cost_total);
-    if (sl.online != nullptr && (!sl.online->has_state() || sl.online->state != pt->present))
-      sl.online->publish_state(pt->present);
+    if (sl.online != nullptr && (!sl.online->has_state() || sl.online->state != live))
+      sl.online->publish_state(live);
   }
 }
 
@@ -498,6 +768,14 @@ std::string RBgridComponent::command(const std::string &json) {
     cJSON *q = cJSON_Parse(json.c_str());
     const char *c = q ? cJSON_GetStringValue(cJSON_GetObjectItem(q, "cmd")) : nullptr;
     const char *sec = q ? cJSON_GetStringValue(cJSON_GetObjectItem(q, "section")) : nullptr;
+    if (c && sec && !strcmp(c, "get") && !strcmp(sec, "ha_slots")) {
+      cJSON_Delete(q);
+      return this->slots_json_();
+    }
+    if (c && sec && !strcmp(c, "set") && !strcmp(sec, "ha_slot")) {
+      cJSON_Delete(q);
+      return this->slot_set_(json.c_str());
+    }
     if (c && sec && !strcmp(c, "get") && !strcmp(sec, "events")) {
       const cJSON *js = cJSON_GetObjectItem(q, "since"), *jl = cJSON_GetObjectItem(q, "limit");
       const char *lv = cJSON_GetStringValue(cJSON_GetObjectItem(q, "level"));

@@ -29,22 +29,38 @@
 enum { RT_THRESHOLD = 0, RT_CHEAPEST = 1, RT_DEADLINE = 2 };
 static const char *const RT_NAMES[] = {"threshold", "cheapest", "deadline"};
 
+/* A rule's id is the hub's: given once from next_id and never handed to another rule, so a rule created after
+ * a deletion cannot take over the deleted rule's entity or automation in Home Assistant. */
 typedef struct {
-    uint8_t  id, type, enabled, consecutive;
+    uint16_t id;
+    uint8_t  type, enabled, consecutive;
     char     name[24];
     float    on_below, off_above;   /* threshold, all-in currency/kWh */
     uint8_t  from_h, to_h;          /* cheapest: daily local window [from_h, to_h); to_h ≤ from_h crosses midnight */
     uint8_t  deadline_h;            /* deadline: local hour */
-    uint8_t  pad;
     uint16_t periods;               /* cheapest / deadline: number of 15-min periods */
 } act_rule_t;
 
-#define ACT_VER 1
+#define ACT_VER 2
 typedef struct {
-    uint8_t    ver, n; uint16_t pad;
+    uint8_t    ver, n; uint16_t next_id;          /* next_id: the id the next new rule gets */
     float      buy_cheap_below, sell_low_below;   /* signal flags; NAN = off */
     act_rule_t r[RBACT_MAX_RULES];
 } act_cfg_t;
+
+/* Version 1 (1.2.x–1.3.1): 8-bit ids that the client chose (or list position + 1). Read once and converted. */
+typedef struct {
+    uint8_t  id, type, enabled, consecutive;
+    char     name[24];
+    float    on_below, off_above;
+    uint8_t  from_h, to_h, deadline_h, pad;
+    uint16_t periods;
+} act_rule_v1_t;
+typedef struct {
+    uint8_t       ver, n; uint16_t pad;
+    float         buy_cheap_below, sell_low_below;
+    act_rule_v1_t r[RBACT_MAX_RULES];
+} act_cfg_v1_t;
 
 typedef struct { bool active; uint32_t active_until, next_start, win_from, win_until; } act_state_t;
 
@@ -299,19 +315,61 @@ static void cfg_save(void)
     nvs_commit(h); nvs_close(h);
 }
 
+static uint16_t max_id(const act_cfg_t *c)
+{
+    uint16_t m = 0;
+    for (int i = 0; i < c->n; i++) if (c->r[i].id > m) m = c->r[i].id;
+    return m;
+}
+
 void rbact_init(void)
 {
     memset(&s_cfg, 0, sizeof(s_cfg));
-    s_cfg.ver = ACT_VER; s_cfg.buy_cheap_below = NAN; s_cfg.sell_low_below = NAN;
+    s_cfg.ver = ACT_VER; s_cfg.next_id = 1; s_cfg.buy_cheap_below = NAN; s_cfg.sell_low_below = NAN;
     nvs_handle_t h;
+    bool migrated = false;
     if (rbgrid_nvs_open("rbact", NVS_READONLY, &h) == ESP_OK) {
-        act_cfg_t c; size_t len = sizeof(c);
-        if (nvs_get_blob(h, "cfg", &c, &len) == ESP_OK && len == sizeof(c) && c.ver == ACT_VER && c.n <= RBACT_MAX_RULES) {
-            for (int i = 0; i < c.n; i++) c.r[i].name[sizeof(c.r[i].name) - 1] = 0;
-            s_cfg = c;
+        static union { act_cfg_t v2; act_cfg_v1_t v1; } buf;   /* room for either version; static: off the stack */
+        act_cfg_v1_t *const v1p = &buf.v1;
+        size_t len = sizeof(buf);
+        if (nvs_get_blob(h, "cfg", &buf, &len) == ESP_OK) {
+            const act_cfg_v1_t v1 = *v1p;
+            const act_cfg_t *c2 = &buf.v2;
+            if (len == sizeof(act_cfg_t) && c2->ver == ACT_VER && c2->n <= RBACT_MAX_RULES) {
+                s_cfg = *c2;
+            } else if (len == sizeof(act_cfg_v1_t) && v1.ver == 1 && v1.n <= RBACT_MAX_RULES) {
+                s_cfg.n = v1.n; s_cfg.buy_cheap_below = v1.buy_cheap_below; s_cfg.sell_low_below = v1.sell_low_below;
+                for (int i = 0; i < v1.n; i++) {
+                    const act_rule_v1_t *o = &v1.r[i]; act_rule_t *r = &s_cfg.r[i];
+                    r->id = o->id; r->type = o->type; r->enabled = o->enabled; r->consecutive = o->consecutive;
+                    memcpy(r->name, o->name, sizeof(r->name));
+                    r->on_below = o->on_below; r->off_above = o->off_above;
+                    r->from_h = o->from_h; r->to_h = o->to_h; r->deadline_h = o->deadline_h; r->periods = o->periods;
+                }
+                migrated = true;
+            }
         }
         nvs_close(h);
     }
+    for (int i = 0; i < s_cfg.n; i++) s_cfg.r[i].name[sizeof(s_cfg.r[i].name) - 1] = 0;
+    uint16_t m = max_id(&s_cfg);
+    if (s_cfg.next_id <= m) s_cfg.next_id = (uint16_t)(m + 1);
+    if (s_cfg.next_id == 0) s_cfg.next_id = 1;
+    if (migrated) cfg_save();
+}
+
+/* The id for a new rule: next_id, skipping ids still in use (only after the 16-bit counter wrapped). */
+static uint16_t take_id(act_cfg_t *n, const act_cfg_t *old)
+{
+    for (int tries = 0; tries < 65535; tries++) {
+        uint16_t id = n->next_id ? n->next_id : 1;
+        n->next_id = (uint16_t)(id == 65535 ? 1 : id + 1);
+        bool used = false;
+        for (int i = 0; i < old->n && !used; i++) used = old->r[i].id == id;
+        for (int i = 0; i < n->n && !used; i++) used = n->r[i].id == id;
+        if (!used) return id;
+    }
+    return 1;
 }
 
 static void add_f(cJSON *o, const char *k, float v) { if (isnan(v)) cJSON_AddNullToObject(o, k); else cJSON_AddNumberToObject(o, k, round((double)v * 1e6) / 1e6); }
@@ -370,6 +428,8 @@ esp_err_t rbact_set(const cJSON *d, char *ef, size_t efl, char *em, size_t eml)
     if (rs) {
         if (!cJSON_IsArray(rs) || cJSON_GetArraySize(rs) > RBACT_MAX_RULES) REJECT("rules", "rules: array of up to %d", RBACT_MAX_RULES);
         act_cfg_t n = c; n.n = 0; memset(n.r, 0, sizeof(n.r));
+        bool claimed[RBACT_MAX_RULES] = {0};   /* which existing rules this set has kept (by id or by name) */
+        bool no_id[RBACT_MAX_RULES] = {0};     /* sent without an id: may keep an existing rule by name and kind */
         const cJSON *e;
         cJSON_ArrayForEach(e, rs) {
             act_rule_t *r = &n.r[n.n];
@@ -377,11 +437,24 @@ esp_err_t rbact_set(const cJSON *d, char *ef, size_t efl, char *em, size_t eml)
             int t = -1;
             for (int k = 0; k < 3 && kind; k++) if (!strcmp(kind, RT_NAMES[k])) t = k;
             if (t < 0) REJECT("kind", "rule %d: kind threshold | cheapest | deadline", n.n);
-            r->type = (uint8_t)t; r->id = (uint8_t)(n.n + 1);
-            const cJSON *v = cJSON_GetObjectItem(e, "id");
-            if (cJSON_IsNumber(v) && v->valueint > 0 && v->valueint < 256) r->id = (uint8_t)v->valueint;
+            r->type = (uint8_t)t;
             const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(e, "name"));
             snprintf(r->name, sizeof(r->name), "%s", name ? name : RT_NAMES[t]);
+            /* Identity: an id that names an existing rule keeps it. A rule sent without an id keeps the id of the
+             * existing rule with the same name and kind (clients that resend the list without ids). Anything else
+             * is a new rule and gets a new id from the hub: an id the client made up (say max + 1) is not taken,
+             * because it may be a deleted rule's id that a Home Assistant entity or automation still points at. */
+            /* Pass 1 (here): an id naming an existing rule. Pass 2 (after the list): name and kind, for rules
+             * without an id, among the existing rules no id claimed — so a new rule listed before an existing one
+             * of the same name cannot take that rule's id. */
+            const cJSON *v = cJSON_GetObjectItem(e, "id");
+            int keep = -1;
+            if (cJSON_IsNumber(v)) {
+                for (int k = 0; k < c.n && keep < 0; k++)
+                    if (!claimed[k] && c.r[k].id == (uint16_t)v->valuedouble && v->valuedouble >= 1) keep = k;
+            }
+            if (keep >= 0) { claimed[keep] = true; r->id = c.r[keep].id; }
+            else { r->id = 0; no_id[n.n] = !cJSON_IsNumber(v); }   /* 0 = given after the list */
             r->enabled = !cJSON_IsFalse(cJSON_GetObjectItem(e, "enabled"));
             if (t == RT_THRESHOLD) {
                 const cJSON *on = cJSON_GetObjectItem(e, "on_below"), *off = cJSON_GetObjectItem(e, "off_above");
@@ -410,6 +483,14 @@ esp_err_t rbact_set(const cJSON *d, char *ef, size_t efl, char *em, size_t eml)
             }
             n.n++;
         }
+        for (int i = 0; i < n.n; i++) {
+            if (n.r[i].id != 0 || !no_id[i]) continue;
+            for (int k = 0; k < c.n; k++)
+                if (!claimed[k] && c.r[k].type == n.r[i].type && !strcmp(c.r[k].name, n.r[i].name)) {
+                    claimed[k] = true; n.r[i].id = c.r[k].id; break;
+                }
+        }
+        for (int i = 0; i < n.n; i++) if (n.r[i].id == 0) n.r[i].id = take_id(&n, &c);
         c = n;
     }
     act_state_t st[RBACT_MAX_RULES]; memset(st, 0, sizeof(st));
